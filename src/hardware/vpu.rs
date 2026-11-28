@@ -67,40 +67,43 @@ impl VectorUnit {
     }
 
     fn unary(&self, vd: MRegPair, vs: MRegPair, lane: LaneBox) -> Vec<Plan> {
-        let out = self.cfg.sram_latency + self.cfg.lane_latency;
+        let c = &self.cfg;
+        let out = c.sram_latency + c.lane_latency;
         self.either_slot(|read, write| {
-            let mut plan = self.reads(&pair(vs), 0, &[read, Resource::LaneBox(lane)]);
+            let mut plan = self.reads(&pair(vs), 0, &[read]);
             plan.extend(self.writes(&pair(vd), out, &[write]));
-            plan
+            self.lane_box(plan, lane, c.sram_latency, c.lane_latency)
         })
     }
 
-    // both sources stream in lockstep, one per read port; results leave on write port 0 only
+    // both sources stream in via both read ports, results leave on write port 0 only
     fn binary(&self, vd: MRegPair, vs1: MRegPair, vs2: MRegPair, lane: LaneBox) -> Vec<Plan> {
-        let out = self.cfg.sram_latency + self.cfg.lane_latency;
-        let (read0, read1, lane) = (self.read_port(0), self.read_port(1), Resource::LaneBox(lane));
+        let c = &self.cfg;
+        let out = c.sram_latency + c.lane_latency;
+        let (read0, read1) = (self.read_port(0), self.read_port(1));
         let mut plan = if vs1 == vs2 {
             // one SRAM read feeds both operands
-            self.reads(&pair(vs1), 0, &[read0, read1, lane])
+            self.reads(&pair(vs1), 0, &[read0, read1])
         } else {
-            let mut plan = self.reads(&pair(vs1), 0, &[read0, lane]);
+            let mut plan = self.reads(&pair(vs1), 0, &[read0]);
             plan.extend(self.reads(&pair(vs2), 0, &[read1]));
             plan
         };
         plan.extend(self.writes(&pair(vd), out, &[self.write_port(0)]));
-        vec![plan]
+        vec![self.lane_box(plan, lane, c.sram_latency, c.lane_latency)]
     }
 
     // both registers of the tile stream at once
-    //  both halves of each result row leave together on both write ports
+    // both halves of each result row leave together on both write ports
     fn row_reduce(&self, vd: MRegPair, vs: MRegPair, lane: LaneBox, latency: u32) -> Vec<Plan> {
-        let out = self.cfg.sram_latency + latency;
+        let c = &self.cfg;
+        let out = c.sram_latency + latency;
         let ([vs_lo, vs_hi], [vd_lo, vd_hi]) = (pair(vs), pair(vd));
-        let mut plan = self.reads(&[vs_lo], 0, &[self.read_port(0), Resource::LaneBox(lane)]);
+        let mut plan = self.reads(&[vs_lo], 0, &[self.read_port(0)]);
         plan.extend(self.reads(&[vs_hi], 0, &[self.read_port(1)]));
         plan.extend(self.writes(&[vd_lo], out, &[self.write_port(0)]));
         plan.extend(self.writes(&[vd_hi], out, &[self.write_port(1)]));
-        vec![plan]
+        vec![self.lane_box(plan, lane, c.sram_latency, latency)]
     }
 
     // source streams in once,the result is ready when its last row has been through
@@ -108,11 +111,10 @@ impl VectorUnit {
     fn col_reduce(&self, vd: MRegPair, vs: MRegPair, lane: LaneBox) -> Vec<Plan> {
         let c = &self.cfg;
         let out = (2 * c.rows - 1) + c.sram_latency + c.lane_latency;
-        let lane = Resource::LaneBox(lane);
         self.either_slot(|read, write| {
-            let mut plan = self.reads(&pair(vs), 0, &[read, lane]);
-            plan.extend(self.writes(&pair(vd), out, &[write, lane]));
-            plan
+            let mut plan = self.reads(&pair(vs), 0, &[read]);
+            plan.extend(self.writes(&pair(vd), out, &[write]));
+            self.lane_box(plan, lane, c.sram_latency, c.lane_latency)
         })
     }
 
@@ -123,46 +125,57 @@ impl VectorUnit {
         let out = 1 + c.sram_latency + c.lane_latency;
         self.either_slot(|read, write| {
             let mut plan = vec![Access::read(ereg(scale), Window::once(0))];
-            plan.extend(self.reads(&pair(vs), 0, &[read, Resource::LaneBox(LaneBox::Pack)]));
+            plan.extend(self.reads(&pair(vs), 0, &[read]));
             plan.push(Access::write(mreg(vd), Window::stream(out, c.rows, 2)).via(write));
-            plan
+            self.lane_box(plan, LaneBox::Pack, c.sram_latency, c.lane_latency)
         })
     }
 
-    // each source row becomes two result rows so the unpacker's output is doubly busy
+    // each source row becomes two result rows, so the unpacker is busy twice as long as rows go in
     fn unpack(&self, vd: MRegPair, vs: MReg, scale: EReg) -> Vec<Plan> {
         let c = &self.cfg;
         let out = c.sram_latency + c.unpack_latency;
         self.either_slot(|read, write| {
             let mut plan = vec![Access::read(ereg(scale), Window::once(0))];
             plan.extend(self.reads(&[mreg(vs)], 0, &[read]));
-            plan.extend(self.writes(&pair(vd), out, &[write, Resource::LaneBox(LaneBox::Unpack)]));
-            plan
+            plan.extend(self.writes(&pair(vd), out, &[write]));
+            self.lane_box(plan, LaneBox::Unpack, c.sram_latency, c.unpack_latency)
         })
     }
 
-    // no source: the lane box writes the immediate straight out
+    // lane box writes the immediate straight out, so its first slot is the one
+    // its first result comes out of
     fn vli(&self, vd: &[RegRef]) -> Vec<Plan> {
         let out = self.cfg.lane_latency;
-        self.either_slot(|_, write| self.writes(vd, out, &[write, Resource::LaneBox(LaneBox::Vli)]))
+        self.either_slot(|_, write| {
+            self.lane_box(self.writes(vd, out, &[write]), LaneBox::Vli, 0, self.cfg.lane_latency)
+        })
+    }
+    
+    // mark a lane box as busy for the duration that it needs to be. for example, for a column reduction, it's busy
+    // from the cycle the first row is read in to the last cycle of writing 
+    fn lane_box(&self, accesses: Vec<Access>, lane: LaneBox, from: u32, latency: u32) -> Plan {
+        let last_write = accesses.iter().filter(|a| a.write).map(|a| a.win.end()).max();
+        let end = last_write.expect("a lane box writes results") + 1 - latency;
+        Plan::from(accesses).hold(Resource::LaneBox(lane), from, end - from)
     }
 
-    // A single-slot op runs on slot 0 if it fits, else slot 1. A slot is a read port and a write
-    // port: its lane-box results can only leave through its own write port.
+    // single-slot op runs on slot 0 if it fits, otherwise slot 1. each slot has a read port and a write
+    // port. slot's lane box results can only leave through its own write port
     fn either_slot(&self, plan: impl Fn(Resource, Resource) -> Plan) -> Vec<Plan> {
         (0..2).map(|i| plan(self.read_port(i), self.write_port(i))).collect()
     }
 
-    fn reads(&self, regs: &[RegRef], at: u32, via: &[Resource]) -> Plan {
+    fn reads(&self, regs: &[RegRef], at: u32, via: &[Resource]) -> Vec<Access> {
         self.streams(regs, at, via, false)
     }
 
-    fn writes(&self, regs: &[RegRef], at: u32, via: &[Resource]) -> Plan {
+    fn writes(&self, regs: &[RegRef], at: u32, via: &[Resource]) -> Vec<Access> {
         self.streams(regs, at, via, true)
     }
 
-    // `regs` streamed one after another from `at`, a row per cycle, each holding `via`
-    fn streams(&self, regs: &[RegRef], at: u32, via: &[Resource], write: bool) -> Plan {
+    // regs streamed one after another from at, a row per cycle, each holding via
+    fn streams(&self, regs: &[RegRef], at: u32, via: &[Resource], write: bool) -> Vec<Access> {
         let rows = self.cfg.rows;
         (0..)
             .zip(regs)

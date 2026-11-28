@@ -56,6 +56,7 @@ impl MatrixUnit {
             Access::read(mreg(vs1), self.stream(t)).via(port),
             Access::write(self.wbuf(vd), self.stream(out)).via(Resource::WeightWrite(self.which)),
         ]
+        .into()
     }
 
     fn matmul(&self, vd: Acc, vs1: MReg, vs2: WBuf, accumulate: bool) -> Plan {
@@ -68,7 +69,7 @@ impl MatrixUnit {
             at: feed,
             rows: c.rows,
             stride: c.weight_skew,
-            hold: (c.rows - 1) * (c.stride + c.weight_skew),
+            hold: (c.rows - 1) * (c.stride + c.weight_skew)
         };
         let mut plan = vec![
             Access::read(mreg(vs1), self.stream(t)).via(self.read_port(0)),
@@ -79,13 +80,13 @@ impl MatrixUnit {
             // partial sums enter the array alongside their activation rows
             plan.push(Access::read(self.acc(vd), self.stream(t)).via(self.acc_read_port(vd)));
         }
-        plan
+        plan.into()
     }
 
     fn push_acc(&self, vd: Acc, src: &[RegRef], ports: &[Resource]) -> Plan {
         let c = &self.cfg;
         let (t, out) = (c.read_at, c.read_at + c.sram_latency);
-        let mut plan: Plan = (src.iter().zip(ports))
+        let mut plan: Vec<Access> = (src.iter().zip(ports))
             .map(|(&reg, &port)| Access::read(reg, self.stream(t)).via(port))
             .collect();
         plan.push(
@@ -93,7 +94,7 @@ impl MatrixUnit {
                 .via(Resource::AccLoadPath(self.which))
                 .via(self.acc_write_port(vd)),
         );
-        plan
+        plan.into()
     }
 
     fn pop(&self, vs2: Acc, dst: &[RegRef], scale: Option<EReg>) -> Plan {
@@ -109,7 +110,7 @@ impl MatrixUnit {
                 .zip(dst)
                 .map(|(i, &reg)| Access::write(reg, self.stream(out)).via(self.write_port(i))),
         );
-        plan
+        plan.into()
     }
 
     // a single-register push streams on read port 1 if it's free, else port 0 

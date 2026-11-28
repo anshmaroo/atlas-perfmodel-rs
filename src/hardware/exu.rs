@@ -54,7 +54,7 @@ pub enum Resource {
     AccWrite(Mxu, u8),
     // weight buffer write port
     WeightWrite(Mxu),
-    // VPU lane box: one op streams through it at a time, from either slot
+    // VPU lane box: takes one row a cycle, from either slot. Booked as a hold
     LaneBox(LaneBox),
     // an MRF bank SRAM ports (1R1W per bank)
     MrfBankRead(u8),
@@ -119,8 +119,36 @@ impl Access {
     }
 }
 
-// sequence of accesses an instruction takes (micro-ops?)
-pub type Plan = Vec<Access>;
+// special case hardware holds for a given number of cycles. for example,
+// lane box holding column reduction's result until it's all reduced and ready
+// to write
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub res: Resource,
+    pub at: u32,
+    pub len: u32,
+}
+
+// everything an instruction takes
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub accesses: Vec<Access>,
+    pub holds: Vec<Hold>,
+}
+
+impl Plan {
+    pub fn hold(mut self, res: Resource, at: u32, len: u32) -> Self {
+        assert!(len > 0, "a hold takes at least one cycle");
+        self.holds.push(Hold { res, at, len });
+        self
+    }
+}
+
+impl From<Vec<Access>> for Plan {
+    fn from(accesses: Vec<Access>) -> Self {
+        Self { accesses, holds: Vec::new() }
+    }
+}
 
 pub trait ExecutionUnit {
     fn plan(&self, insn: &Instruction) -> Vec<Plan>;
