@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 
 use npu_model_rs::hardware::alu::{AluConfig, ScalarUnit};
+use npu_model_rs::hardware::dma::{DmaConfig, DmaUnit, DramTiming};
 use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Memory, Plan, Resource, ScalarRegs};
 use npu_model_rs::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
@@ -10,27 +11,54 @@ use npu_model_rs::hardware::vmem::VmemConfig;
 use npu_model_rs::hardware::vpu::{VectorUnit, VpuConfig};
 use npu_model_rs::hardware::xlu::{CrossLaneUnit, XluConfig};
 use npu_model_rs::isa::{
-    Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, XReg, acc, e,
-    m, mp, w, x,
+    Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, XReg, acc, ch,
+    e, m, mp, w, x,
 };
 
 const ROWS: u32 = 32;
 const BANKS: u8 = 32;
 
 // Register values for planning: x_i is a register-aligned word address (vload/vstore bases are
-// words) in VMEM bank i % 6, 1 KiB further in for each lap of the banks
+// words) in VMEM bank i % 6, 1 KiB further in for each lap of the banks. x31 is 1024, a DMA size.
 struct Fixture;
 
 impl ScalarRegs for Fixture {
     fn xreg(&self, r: XReg) -> u32 {
-        let i = u32::from(r.idx());
-        (i % 6) * 0x10000 + (i / 6) * 0x100
+        match u32::from(r.idx()) {
+            31 => 1024,
+            i => (i % 6) * 0x10000 + (i / 6) * 0x100,
+        }
+    }
+
+    fn dma_base(&self) -> u32 {
+        0
     }
 }
 
+// every register 1024: a register-aligned word address, an in-range byte address, and a DMA size
+struct Uniform;
+
+impl ScalarRegs for Uniform {
+    fn xreg(&self, _: XReg) -> u32 {
+        1024
+    }
+
+    fn dma_base(&self) -> u32 {
+        0
+    }
+}
+
+// DRAM timing without the random part: a 1 KiB transfer takes 46 + 31 * 23 = 759 cycles
+const DRAM: DramTiming = DramTiming { latency: 46, cycles_per_beat: 23, jitter: 0, seed: 0 };
+
 fn plans(insn: I) -> Vec<Plan> {
+    plans_with(insn, &Fixture)
+}
+
+fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
     let mxu = |which| MatrixUnit::new(which, MxuConfig::default(which, ROWS));
     let lsu = LoadStoreUnit::new(LsuConfig::default(ROWS), VmemConfig::default());
+    let dma = DmaUnit::new(DmaConfig { dram: DRAM, ..DmaConfig::default() }, VmemConfig::default());
     let unit: &dyn ExecutionUnit = match insn.spec().exu {
         Exu::Scalar => &ScalarUnit::new(AluConfig::default()),
         Exu::MatrixSystolic => &mxu(Mxu::Mxu0),
@@ -38,9 +66,9 @@ fn plans(insn: I) -> Vec<Plan> {
         Exu::Vector => &VectorUnit::new(VpuConfig::default(ROWS)),
         Exu::Xlu => &CrossLaneUnit::new(XluConfig::default(ROWS)),
         Exu::Lsu => &lsu,
-        other => panic!("no unit planned for {other:?}"),
+        Exu::Dma => &dma,
     };
-    unit.plan(&insn, &Fixture).unwrap()
+    unit.plan(&insn, regs).unwrap()
 }
 
 // a scoreboard with `a` issued at cycle 0 as instruction 0
@@ -106,6 +134,9 @@ fn gap_table() {
     let sw = |v, s| I::Sw { rs2: x(v), imm: zero, rs1: x(s) };
     let vload = |d, s| I::Vload { vd: m(d), imm: zero, rs1: x(s) };
     let vstore = |v, s| I::Vstore { vd: m(v), imm: zero, rs1: x(s) };
+    // 1 KiB (x31) between VMEM word address x[vmem] and DRAM address x[dram]
+    let dload = |vmem, dram, c| I::DmaLoad { rd: x(vmem), rs1: x(dram), rs2: x(31), ch: ch(c) };
+    let dstore = |dram, vmem, c| I::DmaStore { rd: x(dram), rs1: x(vmem), rs2: x(31), ch: ch(c) };
     let pack_e = |d, s, k| I::VpackBf16Fp8 { vd: m(d), vs2: mp(s), es1: e(k) };
     let pop0_e = |d, a, k| I::VmatpopFp8AccMxu0 { vd: m(d), vs2: acc(a), es1: e(k) };
 
@@ -164,6 +195,10 @@ fn gap_table() {
         ("vstore -> vload of its lines", vstore(4, 1), vload(6, 1), 34),
         ("vload and lw in one VMEM bank", vload(4, 1), lw(3, 4), 32),
         ("sw -> lw of its word", sw(3, 4), lw(5, 4), 1),
+        ("dma -> dma on its channel", dload(1, 8, 0), dload(2, 9, 0), 759),
+        ("dma -> dma on another channel", dload(1, 8, 0), dload(2, 9, 1), 1),
+        ("dma.load -> vload of its lines", dload(1, 8, 0), vload(4, 1), 759),
+        ("vstore -> dma.store of its lines", vstore(4, 1), dstore(8, 1, 0), 34),
         ("vload and vpu writing bank 4 (m4, m36)", vload(4, 1), exp(36, 2), 33),
         ("alu -> alu reading its result", xaddi(1, 1), xadd(2, 1, 1), 1),
         ("alu -> alu overwriting its source", xadd(2, 1, 1), xaddi(1, 3), 1),
@@ -311,7 +346,7 @@ fn self_conflicts() {
     assert!(sb.self_conflicts(&pack_lo[0]).is_empty());
 }
 
-// every plan of every scalar, MXU and VPU instruction books exactly the registers it reads and writes,
+// every plan of every modeled instruction books exactly the registers it reads and writes,
 // and doesn't clash with itself
 #[test]
 fn plans_match_footprints() {
@@ -334,6 +369,7 @@ fn plans_match_footprints() {
                 | Exu::Vector
                 | Exu::Xlu
                 | Exu::Lsu
+                | Exu::Dma
         );
         // fence waits for memory operations: its timing comes with the LSU and DMA
         if !planned_exu || mn == Mnemonic::Fence {
@@ -353,7 +389,7 @@ fn plans_match_footprints() {
             })
             .collect();
         let insn = I::from_named(mn, &vals).unwrap();
-        let alternatives = plans(insn);
+        let alternatives = plans_with(insn, &Uniform);
         // alternatives differ only in hardware: same locations, directions and times
         let touches = |plan: &Plan| -> Vec<_> {
             plan.accesses.iter().map(|a| (a.loc, a.write, a.win)).collect()
@@ -366,6 +402,6 @@ fn plans_match_footprints() {
         }
         planned += 1;
     }
-    // scalar (less fence), MXU, VPU, XLU, LSU
-    assert_eq!(planned, 39 + 14 + 29 + 1 + 11);
+    // scalar (less fence), MXU, VPU, XLU, LSU, DMA
+    assert_eq!(planned, 39 + 14 + 29 + 1 + 11 + 4);
 }

@@ -1,5 +1,6 @@
 pub mod alu;
 pub mod core;
+pub mod dma;
 pub mod exu;
 pub mod fetch;
 pub mod lsu;

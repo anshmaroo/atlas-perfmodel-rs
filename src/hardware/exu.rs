@@ -69,6 +69,8 @@ pub enum Resource {
     MrfBankWrite(u8),
     // a VMEM bank: one SRAM port, one read or write a cycle
     VmemBank(u8),
+    // a DMA channel: one transfer at a time
+    DmaChannel(u8),
 }
 
 impl Resource {
@@ -196,6 +198,8 @@ impl From<Vec<Access>> for Plan {
 // scalar register values at issue, read from architectural state
 pub trait ScalarRegs {
     fn xreg(&self, r: XReg) -> u32;
+    // the high word of DMA's DRAM addresses
+    fn dma_base(&self) -> u32;
 }
 
 // why a unit can't plan an instruction
@@ -203,12 +207,15 @@ pub trait ScalarRegs {
 pub enum PlanError {
     // an access the hardware rejects (asserts on)
     BadAddress { mem: Memory, addr: u64, why: &'static str },
+    // a transfer size the hardware rejects
+    BadSize { bytes: u32, why: &'static str },
 }
 
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadAddress { mem, addr, why } => write!(f, "{mem} address {addr:#x} {why}"),
+            Self::BadSize { bytes, why } => write!(f, "a transfer of {bytes} bytes {why}"),
         }
     }
 }

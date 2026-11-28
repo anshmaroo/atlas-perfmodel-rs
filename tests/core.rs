@@ -3,6 +3,7 @@ use npu_model_rs::hardware::core::{
     Core, CoreConfig, FunctionalModel, Interlocks, Run, ScheduleError,
 };
 use npu_model_rs::hardware::exu::{Loc, Resource, ScalarRegs};
+use npu_model_rs::hardware::dma::{DmaConfig, DramTiming};
 use npu_model_rs::hardware::fetch::FetchConfig;
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard};
 use npu_model_rs::isa::{Imm12, Instruction as I, Mxu, XReg, acc, ch, e, m, mp, w, x};
@@ -28,6 +29,10 @@ impl Fixed {
 impl ScalarRegs for Fixed {
     fn xreg(&self, r: XReg) -> u32 {
         self.x[usize::from(r.idx())]
+    }
+
+    fn dma_base(&self) -> u32 {
+        0
     }
 }
 
@@ -212,9 +217,7 @@ fn ecall_halts_without_waiting_out_a_delay() {
 }
 
 #[test]
-fn unsupported_and_illegal_instructions() {
-    let err = core(Interlocks::ALL).run(&[I::DmaConfig { rs1: x(1), ch: ch(0) }]).unwrap_err();
-    assert_eq!(err.to_string(), "#0 dma.config x1, ch0: no Dma unit modeled yet");
+fn illegal_operands() {
     // m2 and m34 share bank 2: no stall lets vadd read both in the same cycle
     let vadd = I::VaddBf16 { vd: mp(0), vs1: mp(2), vs2: mp(34) };
     let err = core(Interlocks::ALL).run(&[vadd]).unwrap_err();
@@ -320,4 +323,76 @@ fn functional_model_runs_at_issue() {
     let mut core = core(Interlocks::NONE);
     core.run(&program).unwrap();
     assert_eq!(core.state().executed, program);
+}
+
+// VMEM word addresses x1 and x6, DRAM addresses x2 and x7, a 1 KiB size in x3; x4 (a size) and x5
+// (a DRAM address) are bad
+fn dma_regs() -> Fixed {
+    let (vmem, dram) = ([(1, 0x800), (6, 0xc00)], [(2, 0x1000), (7, 0x2000)]);
+    Fixed::with(&[vmem[0], dram[0], (3, 1024), (4, 33), (5, 0x1010), vmem[1], dram[1]])
+}
+
+fn dma_load(vmem: i64, dram: i64, size: i64, c: i64) -> I {
+    I::DmaLoad { rd: x(vmem), rs1: x(dram), rs2: x(size), ch: ch(c) }
+}
+
+// DRAM timing without the random part: a 1 KiB transfer takes 46 + 31 * 23 = 759 cycles
+fn steady_dram(interlocks: Interlocks) -> Core<Fixed> {
+    let dram = DramTiming { jitter: 0, ..DramTiming::default() };
+    let dma = DmaConfig { dram, ..DmaConfig::default() };
+    Core::new(CoreConfig { interlocks, dma, ..CoreConfig::default(32) }, dma_regs())
+}
+
+#[test]
+fn dma_wait_holds_issue_until_the_channel_is_free() {
+    let wait = I::DmaWait { ch: ch(0) };
+    let vload = I::Vload { vd: m(0), imm: imm(0), rs1: x(1) };
+    // the transfer holds channel 0 over 2..=760, so the wait issues at 761 even on a static machine
+    let run = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), wait, vload]).unwrap();
+    assert_eq!(issue_cycles(&run), [1, 761, 762]);
+    assert_eq!(run.issued[1].wanted, 2);
+    // without the wait, the vload reads lines the DMA may not have written
+    let err = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), vload]).unwrap_err();
+    let ScheduleError::Hazards { id: 1, hazards, .. } = err else { panic!("{err}") };
+    let raw = |h: &Hazard| matches!(h, Hazard::Data { dep: Dep::Raw, clear_from: 760, .. });
+    assert!(matches!(hazards[..], [ref h] if raw(h)), "{hazards:?}");
+    // a second transfer on a busy channel is illegal; on another channel it runs alongside
+    let err = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 0)]);
+    let busy = |h: &Hazard| matches!(h, Hazard::Structural { res: Resource::DmaChannel(0), .. });
+    let Err(ScheduleError::Hazards { hazards, .. }) = err else { panic!("{err:?}") };
+    assert!(hazards.iter().any(busy), "{hazards:?}");
+    let run = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 1)]);
+    assert_eq!(issue_cycles(&run.unwrap()), [1, 2]);
+}
+
+#[test]
+fn random_dram_timing_is_reproducible() {
+    let program = [dma_load(1, 2, 3, 0), I::DmaWait { ch: ch(0) }];
+    let wait_at = |seed| {
+        let dram = DramTiming { seed, ..DramTiming::default() };
+        let dma = DmaConfig { dram, ..DmaConfig::default() };
+        let cfg = CoreConfig { dma, ..CoreConfig::default(32) };
+        let mut core = Core::new(cfg, dma_regs());
+        let first = core.run(&program).unwrap().issued[1].at;
+        // loading the program again restarts the draws
+        assert_eq!(core.run(&program).unwrap().issued[1].at, first);
+        first
+    };
+    // up to 130 cycles of refresh on top of the steady 759
+    let waits: Vec<u64> = (1..=8).map(wait_at).collect();
+    assert!(waits.iter().all(|&at| (761..=761 + 130).contains(&at)), "{waits:?}");
+    assert!(waits.iter().any(|&at| at != waits[0]), "{waits:?}");
+}
+
+#[test]
+fn transfers_the_dma_rejects() {
+    let error = |insn| steady_dram(Interlocks::NONE).run(&[insn]).unwrap_err().to_string();
+    assert_eq!(
+        error(dma_load(1, 2, 4, 0)),
+        "#0 dma.load x1, x2, x4, ch0: a transfer of 33 bytes isn't a whole number of beats"
+    );
+    assert_eq!(
+        error(dma_load(1, 5, 3, 0)),
+        "#0 dma.load x1, x5, x3, ch0: dram address 0x1010 isn't aligned to a beat"
+    );
 }

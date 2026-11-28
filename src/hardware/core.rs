@@ -7,7 +7,8 @@
 use std::fmt;
 
 use crate::hardware::alu::{AluConfig, ScalarUnit};
-use crate::hardware::exu::{ExecutionUnit, Plan, PlanError, ScalarRegs};
+use crate::hardware::dma::{DmaConfig, DmaUnit};
+use crate::hardware::exu::{ExecutionUnit, Plan, PlanError, Resource, ScalarRegs};
 use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
 use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
@@ -48,6 +49,7 @@ pub struct CoreConfig {
     pub vpu: VpuConfig,
     pub xlu: XluConfig,
     pub lsu: LsuConfig,
+    pub dma: DmaConfig,
 }
 
 impl CoreConfig {
@@ -64,6 +66,7 @@ impl CoreConfig {
             vpu: VpuConfig::default(rows),
             xlu: XluConfig::default(rows),
             lsu: LsuConfig::default(rows),
+            dma: DmaConfig::default(),
         }
     }
 }
@@ -96,8 +99,6 @@ pub struct Run {
 pub enum ScheduleError {
     // more instructions than instruction memory holds
     ProgramTooLarge { words: usize, imem_words: u32 },
-    // no unit models this instruction's execution unit yet
-    NoUnit { id: InsnId, insn: Instruction },
     // its unit can't plan it: an address the hardware rejects
     Plan { id: InsnId, insn: Instruction, error: PlanError },
     // every plan clashes with itself: operands the hardware can't serve (the first plan's
@@ -115,9 +116,6 @@ impl fmt::Display for ScheduleError {
         match self {
             Self::ProgramTooLarge { words, imem_words } => {
                 write!(f, "{words} instructions don't fit in a {imem_words}-word IMEM")
-            }
-            Self::NoUnit { id, insn } => {
-                write!(f, "#{id} {insn}: no {:?} unit modeled yet", insn.spec().exu)
             }
             Self::Plan { id, insn, error } => write!(f, "#{id} {insn}: {error}"),
             Self::IllegalOperands { id, insn, hazards } => {
@@ -148,6 +146,7 @@ pub struct Core<F> {
     vpu: VectorUnit,
     xlu: CrossLaneUnit,
     lsu: LoadStoreUnit,
+    dma: DmaUnit,
     sb: Scoreboard,
     // architectural state, as of the last issued instruction
     state: F,
@@ -168,6 +167,7 @@ impl<F: FunctionalModel> Core<F> {
             vpu: VectorUnit::new(cfg.vpu),
             xlu: CrossLaneUnit::new(cfg.xlu),
             lsu: LoadStoreUnit::new(cfg.lsu, cfg.vmem),
+            dma: DmaUnit::new(cfg.dma, cfg.vmem),
             sb: Scoreboard::new(cfg.mrf_banks, cfg.vmem),
             state,
             next_issue: 0,
@@ -198,6 +198,8 @@ impl<F: FunctionalModel> Core<F> {
         self.fetch = InstructionFetch::new(self.cfg.fetch);
         self.fetch.load(program);
         self.sb = Scoreboard::new(self.cfg.mrf_banks, self.cfg.vmem);
+        // restart the DMA's random DRAM timing so a run is reproducible
+        self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem);
         (self.next_issue, self.next_id, self.halted) = (0, 0, false);
         Ok(())
     }
@@ -213,8 +215,7 @@ impl<F: FunctionalModel> Core<F> {
 
     fn issue(&mut self, Fetched { pc, insn, ready }: Fetched) -> Result<Issued, ScheduleError> {
         let id = self.next_id;
-        let unit = self.unit(insn.spec().exu).ok_or(ScheduleError::NoUnit { id, insn })?;
-        let all = (unit.plan(&insn, &self.state))
+        let all = (self.unit(insn.spec().exu).plan(&insn, &self.state))
             .map_err(|error| ScheduleError::Plan { id, insn, error })?;
         let legal: Vec<usize> =
             (0..all.len()).filter(|&i| self.sb.self_conflicts(&all[i]).is_empty()).collect();
@@ -227,8 +228,13 @@ impl<F: FunctionalModel> Core<F> {
         // ecall and ebreak halt as they reach issue, without waiting out a delay
         let halts = matches!(insn, Instruction::Ecall { .. } | Instruction::Ebreak { .. });
         let wanted = if halts { ready } else { ready.max(self.next_issue) };
+        // dma.wait holds issue until its channel is free, whatever the interlock policy
+        let fence = match insn {
+            Instruction::DmaWait { ch } => self.sb.free_from(Resource::DmaChannel(ch.idx())),
+            _ => 0,
+        };
         let interlocks = self.cfg.interlocks;
-        let (at, i) = self.sb.earliest(&plans, wanted, |h| interlocks.stalls(h));
+        let (at, i) = self.sb.earliest(&plans, wanted.max(fence), |h| interlocks.stalls(h));
         let hazards = self.sb.conflicts(&plans[i], at);
         if !hazards.is_empty() {
             return Err(ScheduleError::Hazards { id, insn, at, hazards });
@@ -247,15 +253,15 @@ impl<F: FunctionalModel> Core<F> {
         Ok(Issued { id, pc, insn, wanted, at, plan: legal[i], done })
     }
 
-    fn unit(&self, exu: Exu) -> Option<&dyn ExecutionUnit> {
+    fn unit(&self, exu: Exu) -> &dyn ExecutionUnit {
         match exu {
-            Exu::Scalar => Some(&self.alu),
-            Exu::Vector => Some(&self.vpu),
-            Exu::MatrixSystolic => Some(&self.mxu0),
-            Exu::MatrixInner => Some(&self.mxu1),
-            Exu::Xlu => Some(&self.xlu),
-            Exu::Lsu => Some(&self.lsu),
-            Exu::Dma => None,
+            Exu::Scalar => &self.alu,
+            Exu::Vector => &self.vpu,
+            Exu::MatrixSystolic => &self.mxu0,
+            Exu::MatrixInner => &self.mxu1,
+            Exu::Xlu => &self.xlu,
+            Exu::Lsu => &self.lsu,
+            Exu::Dma => &self.dma,
         }
     }
 }

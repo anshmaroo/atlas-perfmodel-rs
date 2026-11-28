@@ -18,6 +18,10 @@ impl ScalarRegs for NoFunctionalModel {
     fn xreg(&self, r: XReg) -> u32 {
         panic!("addressing needs {r}, and the functional model (isa_definition) isn't written yet")
     }
+
+    fn dma_base(&self) -> u32 {
+        panic!("addressing needs dma.base, and the functional model isn't written yet")
+    }
 }
 
 impl FunctionalModel for NoFunctionalModel {

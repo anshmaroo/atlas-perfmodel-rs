@@ -94,8 +94,7 @@ impl LoadStoreUnit {
     }
 
     fn word(&self, regs: &dyn ScalarRegs, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
-        let addr = u64::from(regs.xreg(rs1).wrapping_add(imm.sext() as u32));
-        let addr = addr & low_bits(self.vmem.byte_bits());
+        let addr = self.vmem.wrap_byte(u64::from(regs.xreg(rs1).wrapping_add(imm.sext() as u32)));
         let start = addr & !3;
         if start + 4 > self.vmem.bytes() {
             let why = "is past the end of VMEM";
@@ -107,7 +106,7 @@ impl LoadStoreUnit {
     fn lines(&self, regs: &dyn ScalarRegs, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
         let word = u64::from(regs.xreg(rs1).wrapping_add((imm.sext() << 5) as u32));
         let line_bytes = u64::from(self.vmem.line_bytes);
-        let line = (word * 4 / line_bytes) & low_bits(self.vmem.line_bits());
+        let line = self.vmem.line_of_word(word);
         let (rows, addr) = (u64::from(self.cfg.rows), line * line_bytes);
         let len = rows * line_bytes;
         let why = if !line.is_multiple_of(rows) {
@@ -146,10 +145,6 @@ impl ExecutionUnit for LoadStoreUnit {
         };
         Ok(vec![plan])
     }
-}
-
-fn low_bits(bits: u32) -> u64 {
-    (1 << bits) - 1
 }
 
 fn xreg(r: XReg) -> RegRef {

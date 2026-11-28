@@ -37,4 +37,14 @@ impl VmemConfig {
     pub fn line_bits(&self) -> u32 {
         self.byte_bits() - self.line_bytes.ilog2()
     }
+
+    // a byte address as the hardware keeps it
+    pub fn wrap_byte(&self, addr: u64) -> u64 {
+        addr & ((1 << self.byte_bits()) - 1)
+    }
+
+    // the line a 32-bit word address falls in, as the hardware keeps it
+    pub fn line_of_word(&self, word: u64) -> u64 {
+        (word * 4 / u64::from(self.line_bytes)) & ((1 << self.line_bits()) - 1)
+    }
 }

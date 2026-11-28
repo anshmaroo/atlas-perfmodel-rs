@@ -171,6 +171,12 @@ impl Scoreboard {
         hazards
     }
 
+    // the first cycle from which nothing holds `res`
+    pub fn free_from(&self, res: Resource) -> u64 {
+        let last = self.hw.get(&res).and_then(|tl| tl.0.last_key_value());
+        last.map_or(0, |(_, &(end, _))| end)
+    }
+
     // the first plan in preference order, that fits at "t"; else every plan's hazards
     // (this results if we're choosing one of two possible resources, like a port engine)
     pub fn first_fit(&self, plans: &[Plan], t: u64) -> Result<usize, Vec<Vec<Hazard>>> {
