@@ -124,6 +124,7 @@ impl VectorUnit {
         let c = &self.cfg;
         let out = 1 + c.sram_latency + c.lane_latency;
         self.either_slot(|read, write| {
+            // the scale is latched at issue
             let mut plan = vec![Access::read(ereg(scale), Window::once(0))];
             plan.extend(self.reads(&pair(vs), 0, &[read]));
             plan.push(Access::write(mreg(vd), Window::stream(out, c.rows, 2)).via(write));
@@ -136,6 +137,7 @@ impl VectorUnit {
         let c = &self.cfg;
         let out = c.sram_latency + c.unpack_latency;
         self.either_slot(|read, write| {
+            // the scale is latched at issue
             let mut plan = vec![Access::read(ereg(scale), Window::once(0))];
             plan.extend(self.reads(&[mreg(vs)], 0, &[read]));
             plan.extend(self.writes(&pair(vd), out, &[write]));

@@ -101,7 +101,10 @@ impl Scoreboard {
                 .filter(|&(j, e)| e.loc == w.loc && (!e.write || j < i));
             for (_, e) in earlier {
                 let (clear_from, row) = clear_from(0, &e.win, &w.win);
-                if clear_from > 0 {
+                // an instruction takes its operands before its result lands, so it may write a
+                // row in the cycle it reads it ("addi x1, x1, 1"), but not before
+                let latest = if e.write { 0 } else { 1 };
+                if clear_from > latest {
                     hazards.push(Hazard::Data {
                         loc: w.loc,
                         row,

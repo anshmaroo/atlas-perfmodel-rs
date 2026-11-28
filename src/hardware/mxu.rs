@@ -103,6 +103,7 @@ impl MatrixUnit {
         let mut plan = vec![
             Access::read(self.acc(vs2), self.stream(t)).via(self.acc_read_port(vs2)),
         ];
+        // the scale is latched at issue
         plan.extend(scale.map(|e| Access::read(ereg(e), Window::once(0))));
         // write port i carries register i of the destination
         plan.extend(

@@ -1,12 +1,14 @@
-// Scoreboard tests: the MXU and VPU minimum-gap tables, hazard reports, and plan sanity checks.
+// scoreboard tests: the scalar, MXU and VPU minimum-gap tables, hazard reports, and plan sanity checks.
 use std::collections::BTreeSet;
 
+use npu_model_rs::hardware::alu::{AluConfig, ScalarUnit};
 use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Plan, Resource};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard, Scoreboard};
 use npu_model_rs::hardware::vpu::{VectorUnit, VpuConfig};
 use npu_model_rs::isa::{
-    Exu, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, acc, e, m, mp, w,
+    Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, acc, e, m,
+    mp, w, x,
 };
 
 const ROWS: u32 = 32;
@@ -15,6 +17,7 @@ const BANKS: u8 = 32;
 fn plans(insn: I) -> Vec<Plan> {
     let mxu = |which| MatrixUnit::new(which, MxuConfig::default(which, ROWS));
     match insn.spec().exu {
+        Exu::Scalar => ScalarUnit::new(AluConfig::default()).plan(&insn),
         Exu::MatrixSystolic => mxu(Mxu::Mxu0).plan(&insn),
         Exu::MatrixInner => mxu(Mxu::Mxu1).plan(&insn),
         Exu::Vector => VectorUnit::new(VpuConfig::default(ROWS)).plan(&insn),
@@ -75,6 +78,12 @@ fn gap_table() {
     let unpack = |d, s| I::VunpackFp8Bf16 { vd: mp(d), vs2: m(s), es1: e(1) };
     let vli_all = |d| I::VliAll { vd: mp(d), imm };
     let vli_col = |d| I::VliCol { vd: m(d), imm };
+    let one = Imm12::new(1).unwrap();
+    let xaddi = |d, s| I::Addi { rd: x(d), rs1: x(s), imm: one };
+    let xadd = |d, a, b| I::Add { rd: x(d), rs1: x(a), rs2: x(b) };
+    let seli = |d| I::Seli { rd: e(d), imm: one };
+    let pack_e = |d, s, k| I::VpackBf16Fp8 { vd: m(d), vs2: mp(s), es1: e(k) };
+    let pop0_e = |d, a, k| I::VmatpopFp8AccMxu0 { vd: m(d), vs2: acc(a), es1: e(k) };
 
     // (name, A at cycle 0, B, fewest cycles between them); [RTL n] where the RTL sequencer is
     // stricter than the datapath needs
@@ -116,6 +125,11 @@ fn gap_table() {
         ("vpu unpack -> unary on its result", unpack(0, 2), exp(4, 0), 4),
         ("vpu writes to bank 0 (m0, m32)", exp(0, 2), rcp(32, 6), 32),
         ("vpu vli.all -> vli.col, same box", vli_all(0), vli_col(4), 64),
+        ("alu -> alu reading its result", xaddi(1, 1), xadd(2, 1, 1), 1),
+        ("alu -> alu overwriting its source", xadd(2, 1, 1), xaddi(1, 3), 1),
+        ("seli -> vpack scaling by it", seli(1), pack_e(0, 2, 1), 1),
+        ("seli -> mxu0 pop scaling by it", seli(1), pop0_e(8, 0, 1), 1),
+        ("vpack -> seli overwriting its scale", pack_e(0, 2, 1), seli(1), 1),
     ];
     let mut bad = Vec::new();
     for (name, a, b, want) in cases {
@@ -218,7 +232,7 @@ fn self_conflicts() {
     assert!(sb.self_conflicts(&plans(I::VpackBf16Fp8 { vd: m(2), vs2: mp(2), es1: e(1) })[0]).is_empty());
 }
 
-// every plan of every MXU and VPU instruction books exactly the registers it reads and writes,
+// every plan of every scalar, MXU and VPU instruction books exactly the registers it reads and writes,
 // and doesn't clash with itself
 #[test]
 fn plans_match_footprints() {
@@ -233,15 +247,21 @@ fn plans_match_footprints() {
     };
     let mut planned = 0;
     for &mn in Mnemonic::ALL {
-        if !matches!(mn.spec().exu, Exu::MatrixSystolic | Exu::MatrixInner | Exu::Vector) {
+        let planned_exu = matches!(
+            mn.spec().exu,
+            Exu::Scalar | Exu::MatrixSystolic | Exu::MatrixInner | Exu::Vector
+        );
+        // fence waits for memory operations: its timing comes with the LSU and DMA
+        if !planned_exu || mn == Mnemonic::Fence {
             continue;
         }
-        // tensor operands far enough apart not to share registers or banks
+        // tensor operands far enough apart not to share registers or banks; everything else
+        // even, as branch and jump offsets must be
         let vals: Vec<_> = (mn.spec().operands.iter().zip(0..))
             .map(|(o, i)| {
                 let v = match o.kind {
                     OperandKind::MReg | OperandKind::MRegPair => 2 + 4 * i,
-                    kind => (kind.range().1 - 1).min(3),
+                    kind => (kind.range().1 - 1).min(2),
                 };
                 (o.name, v)
             })
@@ -254,5 +274,6 @@ fn plans_match_footprints() {
         }
         planned += 1;
     }
-    assert_eq!(planned, 14 + 29);
+    // scalar (less fence), MXU, VPU
+    assert_eq!(planned, 39 + 14 + 29);
 }
