@@ -198,6 +198,16 @@ fn stall_policy_picks_what_waits() {
 }
 
 #[test]
+fn alternatives_are_arbitrated_on_hardware() {
+    // the weight push holds read port 1, so an acc push takes port 0 instead, even when
+    // nothing waits on hazards
+    let sb = after(I::VmatpushWeightMxu0 { vd: w(0), vs1: m(4) });
+    let push = plans(I::VmatpushAccFp8Mxu0 { vd: acc(0), vs1: m(6) });
+    assert_eq!(sb.earliest(&push, 1, |_| false), (1, 1));
+    assert_eq!(sb.earliest(&push, 1, |_| true), (1, 1));
+}
+
+#[test]
 fn self_conflicts() {
     let sb = Scoreboard::new(BANKS);
     // m2 and m34 share bank 2 (m3 and m35, bank 3), and a binary op reads both in lockstep
@@ -267,7 +277,13 @@ fn plans_match_footprints() {
             })
             .collect();
         let insn = I::from_named(mn, &vals).unwrap();
-        for plan in plans(insn) {
+        let alternatives = plans(insn);
+        // alternatives differ only in hardware: same locations, directions and times
+        let touches = |plan: &Plan| -> Vec<_> {
+            plan.accesses.iter().map(|a| (a.loc, a.write, a.win)).collect()
+        };
+        assert!(alternatives.iter().all(|p| touches(p) == touches(&alternatives[0])), "{insn}");
+        for plan in alternatives {
             assert_eq!(sb.self_conflicts(&plan), [], "{insn}");
             assert_eq!(insn.reads().collect::<BTreeSet<_>>(), regs(&plan, false), "{insn} reads");
             assert_eq!(insn.writes().collect::<BTreeSet<_>>(), regs(&plan, true), "{insn} writes");

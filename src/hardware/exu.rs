@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::hardware::vpu::LaneBox;
 use crate::isa::{Exu, Instruction, Mxu, RegFile, RegRef};
 
@@ -92,6 +94,21 @@ impl From<RegRef> for Loc {
     }
 }
 
+impl fmt::Display for Loc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Reg(reg) => reg.fmt(f),
+            Self::Mem { mem, start, len } => {
+                let name = match mem {
+                    Memory::Vmem => "vmem",
+                    Memory::Dram => "dram",
+                };
+                write!(f, "{name}[{start:#x}..{:#x}]", start + len)
+            }
+        }
+    }
+}
+
 // one location read or written over a window and the hardware the stream holds while it runs
 // scoreboard will check the location for data hazards and hardware for data hazards
 
@@ -142,6 +159,13 @@ impl Plan {
         self.holds.push(Hold { res, at, len });
         self
     }
+
+    // last cycle anything in the plan is in use (0 for an empty plan)
+    pub fn end(&self) -> u32 {
+        let accesses = self.accesses.iter().map(|a| a.win.end());
+        let holds = self.holds.iter().map(|h| h.at + h.len - 1);
+        accesses.chain(holds).max().unwrap_or(0)
+    }
 }
 
 impl From<Vec<Access>> for Plan {
@@ -151,5 +175,7 @@ impl From<Vec<Access>> for Plan {
 }
 
 pub trait ExecutionUnit {
+    // the plans `insn` can run with, in preference order. Alternatives differ only in the
+    // hardware they take (which port or slot), never in what they touch or when
     fn plan(&self, insn: &Instruction) -> Vec<Plan>;
 }

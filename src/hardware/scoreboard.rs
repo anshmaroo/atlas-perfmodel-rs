@@ -7,6 +7,7 @@
 
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use crate::hardware::exu::{Loc, Plan, Resource, Window};
 
@@ -18,6 +19,16 @@ pub enum Dep {
     Raw,
     War,
     Waw,
+}
+
+impl fmt::Display for Dep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Raw => "RAW",
+            Self::War => "WAR",
+            Self::Waw => "WAW",
+        })
+    }
 }
 
 // hazards describing why a plan does not fit
@@ -33,6 +44,26 @@ impl Hazard {
     pub fn clear_from(&self) -> u64 {
         match *self {
             Self::Data { clear_from, .. } | Self::Structural { clear_from, .. } => clear_from,
+        }
+    }
+}
+
+impl fmt::Display for Hazard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let who = |id: Option<InsnId>| id.map_or("itself".to_owned(), |id| format!("#{id}"));
+        match *self {
+            Self::Data { loc, row, dep, earlier, at, until, .. } => write!(
+                f,
+                "{dep} on {loc} row {row} against {}: touched at {at}, busy through {until}",
+                who(earlier)
+            )?,
+            Self::Structural { res, cycle, holder, .. } => {
+                write!(f, "{res:?} taken at {cycle} by {}", who(holder))?
+            }
+        }
+        match self.clear_from() {
+            u64::MAX => Ok(()),
+            clear => write!(f, " (issue >= {clear})"),
         }
     }
 }
@@ -142,7 +173,10 @@ impl Scoreboard {
         Err(blocked)
     }
 
-    // first cycle from "from" where the inputted plan has no hazard that the stall function handles
+    // first cycle from "from" where the instruction issues, and the plan it takes. At each cycle
+    // the hardware picks the first plan whose hardware is free (alternatives differ only in
+    // hardware, like which port or slot), else the first plan, and issues unless one of that
+    // plan's hazards stalls. Hazards that don't stall are left for the caller.
     // typical stall functions:
     //   - interlocked fully: true
     //   - statically scheduled: false
@@ -155,16 +189,17 @@ impl Scoreboard {
         assert!(!plans.is_empty(), "an instruction has at least one plan");
         let mut t = from;
         loop {
-            let mut next = u64::MAX;
-            for (i, plan) in plans.iter().enumerate() {
-                // a plan can't fit before its slowest hazard clears
-                let hazards = self.conflicts(plan, t);
-                match hazards.iter().filter(|h| stall(h)).map(Hazard::clear_from).max() {
-                    None => return (t, i),
-                    Some(clear) => next = next.min(clear),
-                }
+            let hazards: Vec<_> = plans.iter().map(|plan| self.conflicts(plan, t)).collect();
+            let free = |h: &[Hazard]| h.iter().all(|h| matches!(h, Hazard::Data { .. }));
+            let i = hazards.iter().position(|h| free(h)).unwrap_or(0);
+            if !hazards[i].iter().any(&stall) {
+                return (t, i);
             }
-            t = next;
+            // a plan can't issue before its slowest stalling hazard clears
+            t = (hazards.iter())
+                .map(|h| h.iter().filter(|h| stall(h)).map(Hazard::clear_from).max().unwrap_or(t + 1))
+                .min()
+                .unwrap();
         }
     }
 
