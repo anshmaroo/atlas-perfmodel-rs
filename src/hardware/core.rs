@@ -7,10 +7,12 @@
 use std::fmt;
 
 use crate::hardware::alu::{AluConfig, ScalarUnit};
-use crate::hardware::exu::{ExecutionUnit, Plan};
+use crate::hardware::exu::{ExecutionUnit, Plan, PlanError, ScalarRegs};
 use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
+use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
 use crate::hardware::scoreboard::{Hazard, InsnId, Scoreboard};
+use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::{VectorUnit, VpuConfig};
 use crate::hardware::xlu::{CrossLaneUnit, XluConfig};
 use crate::isa::{Exu, Instruction, Mxu};
@@ -37,6 +39,7 @@ impl Interlocks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreConfig {
     pub mrf_banks: u8,
+    pub vmem: VmemConfig,
     pub interlocks: Interlocks,
     pub fetch: FetchConfig,
     pub alu: AluConfig,
@@ -44,6 +47,7 @@ pub struct CoreConfig {
     pub mxu1: MxuConfig,
     pub vpu: VpuConfig,
     pub xlu: XluConfig,
+    pub lsu: LsuConfig,
 }
 
 impl CoreConfig {
@@ -51,6 +55,7 @@ impl CoreConfig {
     pub fn default(rows: u32) -> Self {
         Self {
             mrf_banks: 32,
+            vmem: VmemConfig::default(),
             interlocks: Interlocks::NONE,
             fetch: FetchConfig::default(),
             alu: AluConfig::default(),
@@ -58,6 +63,7 @@ impl CoreConfig {
             mxu1: MxuConfig::default(Mxu::Mxu1, rows),
             vpu: VpuConfig::default(rows),
             xlu: XluConfig::default(rows),
+            lsu: LsuConfig::default(rows),
         }
     }
 }
@@ -92,6 +98,8 @@ pub enum ScheduleError {
     ProgramTooLarge { words: usize, imem_words: u32 },
     // no unit models this instruction's execution unit yet
     NoUnit { id: InsnId, insn: Instruction },
+    // its unit can't plan it: an address the hardware rejects
+    Plan { id: InsnId, insn: Instruction, error: PlanError },
     // every plan clashes with itself: operands the hardware can't serve (the first plan's
     // clashes)
     IllegalOperands { id: InsnId, insn: Instruction, hazards: Vec<Hazard> },
@@ -111,6 +119,7 @@ impl fmt::Display for ScheduleError {
             Self::NoUnit { id, insn } => {
                 write!(f, "#{id} {insn}: no {:?} unit modeled yet", insn.spec().exu)
             }
+            Self::Plan { id, insn, error } => write!(f, "#{id} {insn}: {error}"),
             Self::IllegalOperands { id, insn, hazards } => {
                 write!(f, "#{id} {insn}: operands clash with each other: {}", list(hazards))
             }
@@ -123,7 +132,14 @@ impl fmt::Display for ScheduleError {
 
 impl std::error::Error for ScheduleError {}
 
-pub struct Core {
+// The functional model as timing sees it. It applies each instruction to architectural state as
+// the instruction issues, in program order (isa_definition); timing reads scalar registers from
+// that state to form addresses.
+pub trait FunctionalModel: ScalarRegs {
+    fn execute(&mut self, insn: &Instruction);
+}
+
+pub struct Core<F> {
     cfg: CoreConfig,
     fetch: InstructionFetch,
     alu: ScalarUnit,
@@ -131,15 +147,18 @@ pub struct Core {
     mxu1: MatrixUnit,
     vpu: VectorUnit,
     xlu: CrossLaneUnit,
+    lsu: LoadStoreUnit,
     sb: Scoreboard,
+    // architectural state, as of the last issued instruction
+    state: F,
     // first cycle the next instruction may issue
     next_issue: u64,
     next_id: InsnId,
     halted: bool,
 }
 
-impl Core {
-    pub fn new(cfg: CoreConfig) -> Self {
+impl<F: FunctionalModel> Core<F> {
+    pub fn new(cfg: CoreConfig, state: F) -> Self {
         Self {
             cfg,
             fetch: InstructionFetch::new(cfg.fetch),
@@ -148,11 +167,17 @@ impl Core {
             mxu1: MatrixUnit::new(Mxu::Mxu1, cfg.mxu1),
             vpu: VectorUnit::new(cfg.vpu),
             xlu: CrossLaneUnit::new(cfg.xlu),
-            sb: Scoreboard::new(cfg.mrf_banks),
+            lsu: LoadStoreUnit::new(cfg.lsu, cfg.vmem),
+            sb: Scoreboard::new(cfg.mrf_banks, cfg.vmem),
+            state,
             next_issue: 0,
             next_id: 0,
             halted: false,
         }
+    }
+
+    pub fn state(&self) -> &F {
+        &self.state
     }
 
     // runs a straight-line program from reset, stopping at the first error
@@ -163,14 +188,17 @@ impl Core {
         Ok(Run { issued, cycles })
     }
 
-    // resets the machine with `program` in instruction memory, fetching from word 0
+    // restarts timing with `program` in instruction memory, fetching from word 0. Architectural
+    // state is the functional model's
     pub fn load(&mut self, program: &[Instruction]) -> Result<(), ScheduleError> {
         let imem_words = self.cfg.fetch.imem_words;
         if program.len() > imem_words as usize {
             return Err(ScheduleError::ProgramTooLarge { words: program.len(), imem_words });
         }
-        *self = Self::new(self.cfg);
+        self.fetch = InstructionFetch::new(self.cfg.fetch);
         self.fetch.load(program);
+        self.sb = Scoreboard::new(self.cfg.mrf_banks, self.cfg.vmem);
+        (self.next_issue, self.next_id, self.halted) = (0, 0, false);
         Ok(())
     }
 
@@ -186,7 +214,8 @@ impl Core {
     fn issue(&mut self, Fetched { pc, insn, ready }: Fetched) -> Result<Issued, ScheduleError> {
         let id = self.next_id;
         let unit = self.unit(insn.spec().exu).ok_or(ScheduleError::NoUnit { id, insn })?;
-        let all = unit.plan(&insn);
+        let all = (unit.plan(&insn, &self.state))
+            .map_err(|error| ScheduleError::Plan { id, insn, error })?;
         let legal: Vec<usize> =
             (0..all.len()).filter(|&i| self.sb.self_conflicts(&all[i]).is_empty()).collect();
         if legal.is_empty() {
@@ -207,6 +236,8 @@ impl Core {
         self.sb.commit(&plans[i], at, id);
         self.sb.retire(at);
         self.fetch.issued(at);
+        // the functional model runs at issue: later instructions see this one's results
+        self.state.execute(&insn);
 
         let delay = delay(&insn);
         self.next_issue = at + 1 + delay;
@@ -223,7 +254,8 @@ impl Core {
             Exu::MatrixSystolic => Some(&self.mxu0),
             Exu::MatrixInner => Some(&self.mxu1),
             Exu::Xlu => Some(&self.xlu),
-            Exu::Dma | Exu::Lsu => None,
+            Exu::Lsu => Some(&self.lsu),
+            Exu::Dma => None,
         }
     }
 }

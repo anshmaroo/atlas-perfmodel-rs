@@ -1,12 +1,48 @@
 // Core tests: straight-line programs, statically scheduled and with interlocks.
-use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks, Run, ScheduleError};
-use npu_model_rs::hardware::exu::Resource;
+use npu_model_rs::hardware::core::{
+    Core, CoreConfig, FunctionalModel, Interlocks, Run, ScheduleError,
+};
+use npu_model_rs::hardware::exu::{Loc, Resource, ScalarRegs};
 use npu_model_rs::hardware::fetch::FetchConfig;
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard};
-use npu_model_rs::isa::{Imm12, Instruction as I, Mxu, acc, e, m, mp, w, x};
+use npu_model_rs::isa::{Imm12, Instruction as I, Mxu, XReg, acc, ch, e, m, mp, w, x};
 
-fn core(interlocks: Interlocks) -> Core {
-    Core::new(CoreConfig { interlocks, ..CoreConfig::default(32) })
+// Stands in for the functional model: fixed register values, and a record of what it was asked
+// to execute
+#[derive(Clone, Default)]
+struct Fixed {
+    x: [u32; 32],
+    executed: Vec<I>,
+}
+
+impl Fixed {
+    fn with(regs: &[(u8, u32)]) -> Self {
+        let mut fixed = Self::default();
+        for &(i, value) in regs {
+            fixed.x[usize::from(i)] = value;
+        }
+        fixed
+    }
+}
+
+impl ScalarRegs for Fixed {
+    fn xreg(&self, r: XReg) -> u32 {
+        self.x[usize::from(r.idx())]
+    }
+}
+
+impl FunctionalModel for Fixed {
+    fn execute(&mut self, insn: &I) {
+        self.executed.push(*insn);
+    }
+}
+
+fn core_with(interlocks: Interlocks, state: Fixed) -> Core<Fixed> {
+    Core::new(CoreConfig { interlocks, ..CoreConfig::default(32) }, state)
+}
+
+fn core(interlocks: Interlocks) -> Core<Fixed> {
+    core_with(interlocks, Fixed::default())
 }
 
 fn imm(v: i64) -> Imm12 {
@@ -112,7 +148,8 @@ fn data_interlocks_with_unchecked_hardware() {
     let err = core(data_only).run(&pushes).unwrap_err();
     let ScheduleError::Hazards { id: 1, at: 2, hazards, .. } = err else { panic!("{err}") };
     let write_port = Resource::WeightWrite(Mxu::Mxu0);
-    assert!(hazards.iter().any(|h| matches!(h, Hazard::Structural { res, .. } if *res == write_port)));
+    let on_port = |h: &Hazard| matches!(h, Hazard::Structural { res, .. } if *res == write_port);
+    assert!(hazards.iter().any(on_port));
     // fully interlocked, the second push waits for it
     assert_eq!(issue_cycles(&core(Interlocks::ALL).run(&pushes).unwrap()), [1, 33]);
 }
@@ -149,14 +186,15 @@ fn fetch_latency_is_paid_once() {
         I::Addi { rd: x(2), rs1: x(1), imm: imm(6) },
         I::Addi { rd: x(3), rs1: x(2), imm: imm(7) },
     ];
-    let slow = CoreConfig { fetch: FetchConfig { latency: 3, ..FetchConfig::default() }, ..CoreConfig::default(32) };
-    let run = Core::new(slow).run(&program).unwrap();
+    let with_fetch = |fetch| CoreConfig { fetch, ..CoreConfig::default(32) };
+    let slow = with_fetch(FetchConfig { latency: 3, ..FetchConfig::default() });
+    let run = Core::new(slow, Fixed::default()).run(&program).unwrap();
     // the front end fills once, then keeps pace with issue
     assert_eq!(issue_cycles(&run), [3, 4, 5]);
     assert_eq!(run.issued.iter().map(|i| i.pc).collect::<Vec<_>>(), [0, 1, 2]);
 
-    let tiny = CoreConfig { fetch: FetchConfig { imem_words: 2, ..FetchConfig::default() }, ..CoreConfig::default(32) };
-    let err = Core::new(tiny).run(&program).unwrap_err();
+    let tiny = with_fetch(FetchConfig { imem_words: 2, ..FetchConfig::default() });
+    let err = Core::new(tiny, Fixed::default()).run(&program).unwrap_err();
     assert_eq!(err, ScheduleError::ProgramTooLarge { words: 3, imem_words: 2 });
 }
 
@@ -175,8 +213,8 @@ fn ecall_halts_without_waiting_out_a_delay() {
 
 #[test]
 fn unsupported_and_illegal_instructions() {
-    let err = core(Interlocks::ALL).run(&[I::Lw { rd: x(1), imm: imm(0), rs1: x(2) }]).unwrap_err();
-    assert_eq!(err.to_string(), "#0 lw x1, 0, x2: no Lsu unit modeled yet");
+    let err = core(Interlocks::ALL).run(&[I::DmaConfig { rs1: x(1), ch: ch(0) }]).unwrap_err();
+    assert_eq!(err.to_string(), "#0 dma.config x1, ch0: no Dma unit modeled yet");
     // m2 and m34 share bank 2: no stall lets vadd read both in the same cycle
     let vadd = I::VaddBf16 { vd: mp(0), vs1: mp(2), vs2: mp(34) };
     let err = core(Interlocks::ALL).run(&[vadd]).unwrap_err();
@@ -215,4 +253,71 @@ fn interlocked_schedule_pads_into_a_valid_static_one() {
     };
     assert_eq!(real(&fixed), issue_cycles(&stalled));
     assert_eq!(fixed.cycles, stalled.cycles);
+}
+
+// word addresses: x1 and x2 each name a register's worth of VMEM in bank 0, x3 one in bank 1
+fn vmem_regs() -> Fixed {
+    Fixed::with(&[(1, 0x800), (2, 0xc00), (3, 0x10000)])
+}
+
+#[test]
+fn vmem_ranges_conflict_where_they_overlap() {
+    let store = I::Vstore { vd: m(0), imm: imm(0), rs1: x(1) };
+    let load = |rs1| I::Vload { vd: m(2), imm: imm(0), rs1: x(rs1) };
+    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program);
+    // loading the lines just stored: they're ready a row at a time, but bank 0 is single-ported
+    let err = run(&[store, load(1)]).unwrap_err();
+    let ScheduleError::Hazards { id: 1, hazards, .. } = err else { panic!("{err}") };
+    let raw = |h: &Hazard| matches!(h, Hazard::Data { dep: Dep::Raw, loc: Loc::Mem { .. }, .. });
+    let bank0 = |h: &Hazard| matches!(h, Hazard::Structural { res: Resource::VmemBank(0), .. });
+    assert!(hazards.iter().any(raw) && hazards.iter().any(bank0), "{hazards:?}");
+    // other lines in the same bank don't overlap the data, but still wait for the bank
+    let err = run(&[store, load(2)]).unwrap_err();
+    let ScheduleError::Hazards { id: 1, hazards, .. } = err else { panic!("{err}") };
+    assert!(hazards.iter().all(bank0), "{hazards:?}");
+    // a different bank runs alongside
+    assert_eq!(issue_cycles(&run(&[store, load(3)]).unwrap()), [1, 2]);
+}
+
+#[test]
+fn scalar_load_use() {
+    let lw = I::Lw { rd: x(4), imm: imm(0), rs1: x(1) };
+    let add = I::Add { rd: x(5), rs1: x(4), rs2: x(4) };
+    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program);
+    // the load writes x4 back at T+3, and a read in that cycle still sees the old value
+    let err = run(&[lw, add]).unwrap_err();
+    assert!(matches!(err, ScheduleError::Hazards { id: 1, at: 2, .. }), "{err}");
+    assert_eq!(issue_cycles(&run(&[lw, delay(2), add]).unwrap()), [1, 2, 5]);
+}
+
+#[test]
+fn addresses_the_lsu_rejects() {
+    let state = Fixed::with(&[(1, 8), (2, 0x60000), (3, 0x17_fffc)]);
+    let error = |insn| core_with(Interlocks::NONE, state.clone()).run(&[insn]).unwrap_err();
+    let vload = |rs1| I::Vload { vd: m(0), imm: imm(0), rs1: x(rs1) };
+    // a base of word 8 is line 1, not a register boundary
+    assert_eq!(
+        error(vload(1)).to_string(),
+        "#0 vload m0, 0, x1: vmem address 0x20 isn't aligned to a register"
+    );
+    // word 0x60000 is byte 0x180000, the end of the six 256 KiB banks
+    assert_eq!(
+        error(vload(2)).to_string(),
+        "#0 vload m0, 0, x2: vmem address 0x180000 runs past the end of VMEM"
+    );
+    // scalar addresses are bytes: the last word is fine, the one after isn't
+    let lw = |offset| I::Lw { rd: x(4), imm: imm(offset), rs1: x(3) };
+    assert!(core_with(Interlocks::NONE, state.clone()).run(&[lw(0)]).is_ok());
+    assert_eq!(
+        error(lw(4)).to_string(),
+        "#0 lw x4, 4, x3: vmem address 0x180000 is past the end of VMEM"
+    );
+}
+
+#[test]
+fn functional_model_runs_at_issue() {
+    let program = mxu0_tile(Some(62));
+    let mut core = core(Interlocks::NONE);
+    core.run(&program).unwrap();
+    assert_eq!(core.state().executed, program);
 }

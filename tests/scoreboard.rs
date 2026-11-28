@@ -1,35 +1,51 @@
-// scoreboard tests: the scalar, MXU and VPU minimum-gap tables, hazard reports, and plan sanity checks.
+// scoreboard tests: every unit's minimum-gap table, hazard reports, and plan sanity checks.
 use std::collections::BTreeSet;
 
 use npu_model_rs::hardware::alu::{AluConfig, ScalarUnit};
-use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Plan, Resource};
+use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Memory, Plan, Resource, ScalarRegs};
+use npu_model_rs::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard, Scoreboard};
+use npu_model_rs::hardware::vmem::VmemConfig;
 use npu_model_rs::hardware::vpu::{VectorUnit, VpuConfig};
 use npu_model_rs::hardware::xlu::{CrossLaneUnit, XluConfig};
 use npu_model_rs::isa::{
-    Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, acc, e, m,
-    mp, w, x,
+    Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, XReg, acc, e,
+    m, mp, w, x,
 };
 
 const ROWS: u32 = 32;
 const BANKS: u8 = 32;
 
+// Register values for planning: x_i is a register-aligned word address (vload/vstore bases are
+// words) in VMEM bank i % 6, 1 KiB further in for each lap of the banks
+struct Fixture;
+
+impl ScalarRegs for Fixture {
+    fn xreg(&self, r: XReg) -> u32 {
+        let i = u32::from(r.idx());
+        (i % 6) * 0x10000 + (i / 6) * 0x100
+    }
+}
+
 fn plans(insn: I) -> Vec<Plan> {
     let mxu = |which| MatrixUnit::new(which, MxuConfig::default(which, ROWS));
-    match insn.spec().exu {
-        Exu::Scalar => ScalarUnit::new(AluConfig::default()).plan(&insn),
-        Exu::MatrixSystolic => mxu(Mxu::Mxu0).plan(&insn),
-        Exu::MatrixInner => mxu(Mxu::Mxu1).plan(&insn),
-        Exu::Vector => VectorUnit::new(VpuConfig::default(ROWS)).plan(&insn),
-        Exu::Xlu => CrossLaneUnit::new(XluConfig::default(ROWS)).plan(&insn),
+    let lsu = LoadStoreUnit::new(LsuConfig::default(ROWS), VmemConfig::default());
+    let unit: &dyn ExecutionUnit = match insn.spec().exu {
+        Exu::Scalar => &ScalarUnit::new(AluConfig::default()),
+        Exu::MatrixSystolic => &mxu(Mxu::Mxu0),
+        Exu::MatrixInner => &mxu(Mxu::Mxu1),
+        Exu::Vector => &VectorUnit::new(VpuConfig::default(ROWS)),
+        Exu::Xlu => &CrossLaneUnit::new(XluConfig::default(ROWS)),
+        Exu::Lsu => &lsu,
         other => panic!("no unit planned for {other:?}"),
-    }
+    };
+    unit.plan(&insn, &Fixture).unwrap()
 }
 
 // a scoreboard with `a` issued at cycle 0 as instruction 0
 fn after(a: I) -> Scoreboard {
-    let mut sb = Scoreboard::new(BANKS);
+    let mut sb = Scoreboard::new(BANKS, VmemConfig::default());
     let pa = plans(a);
     let i = sb.first_fit(&pa, 0).unwrap();
     sb.commit(&pa[i], 0, 0);
@@ -85,6 +101,11 @@ fn gap_table() {
     let xaddi = |d, s| I::Addi { rd: x(d), rs1: x(s), imm: one };
     let xadd = |d, a, b| I::Add { rd: x(d), rs1: x(a), rs2: x(b) };
     let seli = |d| I::Seli { rd: e(d), imm: one };
+    let zero = Imm12::new(0).unwrap();
+    let lw = |d, s| I::Lw { rd: x(d), imm: zero, rs1: x(s) };
+    let sw = |v, s| I::Sw { rs2: x(v), imm: zero, rs1: x(s) };
+    let vload = |d, s| I::Vload { vd: m(d), imm: zero, rs1: x(s) };
+    let vstore = |v, s| I::Vstore { vd: m(v), imm: zero, rs1: x(s) };
     let pack_e = |d, s, k| I::VpackBf16Fp8 { vd: m(d), vs2: mp(s), es1: e(k) };
     let pop0_e = |d, a, k| I::VmatpopFp8AccMxu0 { vd: m(d), vs2: acc(a), es1: e(k) };
 
@@ -133,6 +154,17 @@ fn gap_table() {
         ("vpu -> xlu reading its result", exp(0, 2), trpose(8, 0), 2),
         ("mxu0 pop -> xlu reading its result", pop0(8, 0), trpose(10, 8), 1),
         ("xlu and vpu reading bank 4 (m4, m36)", trpose(8, 4), exp(10, 36), 33),
+        ("lw -> alu using its result", lw(1, 2), xadd(3, 1, 1), 4),
+        ("vload -> vpu reading its result", vload(4, 1), exp(6, 4), 4),
+        ("vpu -> vstore of its result", exp(0, 2), vstore(0, 1), 2),
+        ("vload -> vload [RTL 35]", vload(4, 1), vload(6, 1), 32),
+        ("vstore -> vstore [RTL 35]", vstore(4, 1), vstore(6, 1), 32),
+        ("vload and vstore in different VMEM banks", vload(4, 1), vstore(6, 2), 1),
+        ("vload and vstore in one VMEM bank", vload(4, 1), vstore(6, 7), 30),
+        ("vstore -> vload of its lines", vstore(4, 1), vload(6, 1), 34),
+        ("vload and lw in one VMEM bank", vload(4, 1), lw(3, 4), 32),
+        ("sw -> lw of its word", sw(3, 4), lw(5, 4), 1),
+        ("vload and vpu writing bank 4 (m4, m36)", vload(4, 1), exp(36, 2), 33),
         ("alu -> alu reading its result", xaddi(1, 1), xadd(2, 1, 1), 1),
         ("alu -> alu overwriting its source", xadd(2, 1, 1), xaddi(1, 3), 1),
         ("seli -> vpack scaling by it", seli(1), pack_e(0, 2, 1), 1),
@@ -179,6 +211,33 @@ fn hazards_name_the_clash() {
         clear_from: 32,
     };
     assert_eq!(sb.conflicts(&rcp[1], 31), [bank(0, 33), bank(1, 65)]);
+
+    // a vload of the lines a vstore is writing: each line is there a cycle after it's written,
+    // but the vstore holds single-ported VMEM bank 1 until 35
+    let zero = Imm12::new(0).unwrap();
+    let sb = after(I::Vstore { vd: m(4), imm: zero, rs1: x(1) });
+    let vload = plans(I::Vload { vd: m(6), imm: zero, rs1: x(1) });
+    let lines = Loc::Mem { mem: Memory::Vmem, start: 0x40000, len: 0x400 };
+    assert_eq!(
+        sb.conflicts(&vload[0], 1),
+        [
+            Hazard::Data {
+                loc: lines,
+                row: 0,
+                dep: Dep::Raw,
+                earlier: Some(0),
+                at: 2,
+                until: 3,
+                clear_from: 3
+            },
+            Hazard::Structural {
+                res: Resource::VmemBank(1),
+                cycle: 3,
+                holder: Some(0),
+                clear_from: 34
+            },
+        ]
+    );
 }
 
 #[test]
@@ -217,7 +276,7 @@ fn alternatives_are_arbitrated_on_hardware() {
 
 #[test]
 fn self_conflicts() {
-    let sb = Scoreboard::new(BANKS);
+    let sb = Scoreboard::new(BANKS, VmemConfig::default());
     // m2 and m34 share bank 2 (m3 and m35, bank 3), and a binary op reads both in lockstep
     let same_bank = plans(I::VaddBf16 { vd: mp(0), vs1: mp(2), vs2: mp(34) });
     let clashes: Vec<_> = sb.self_conflicts(&same_bank[0]);
@@ -229,7 +288,8 @@ fn self_conflicts() {
         ]
     ));
     // one register as both operands is a single read
-    assert!(sb.self_conflicts(&plans(I::VmulBf16 { vd: mp(0), vs1: mp(2), vs2: mp(2) })[0]).is_empty());
+    let same_reg = plans(I::VmulBf16 { vd: mp(0), vs1: mp(2), vs2: mp(2) });
+    assert!(sb.self_conflicts(&same_reg[0]).is_empty());
 
     // pack into the source's high register: result row 0 lands at 3, before m3 is read at 32
     let m3 = Loc::Reg(RegRef { file: RegFile::Mrf, idx: 3 });
@@ -247,19 +307,20 @@ fn self_conflicts() {
         }]
     );
     // into the low register, each row is read before it's overwritten
-    assert!(sb.self_conflicts(&plans(I::VpackBf16Fp8 { vd: m(2), vs2: mp(2), es1: e(1) })[0]).is_empty());
+    let pack_lo = plans(I::VpackBf16Fp8 { vd: m(2), vs2: mp(2), es1: e(1) });
+    assert!(sb.self_conflicts(&pack_lo[0]).is_empty());
 }
 
 // every plan of every scalar, MXU and VPU instruction books exactly the registers it reads and writes,
 // and doesn't clash with itself
 #[test]
 fn plans_match_footprints() {
-    let sb = Scoreboard::new(BANKS);
+    let sb = Scoreboard::new(BANKS, VmemConfig::default());
     let regs = |plan: &Plan, write: bool| -> BTreeSet<RegRef> {
         (plan.accesses.iter().filter(|a| a.write == write))
-            .map(|a| match a.loc {
-                Loc::Reg(r) => r,
-                Loc::Mem { .. } => panic!("no memory here"),
+            .filter_map(|a| match a.loc {
+                Loc::Reg(r) => Some(r),
+                Loc::Mem { .. } => None,
             })
             .collect()
     };
@@ -267,18 +328,25 @@ fn plans_match_footprints() {
     for &mn in Mnemonic::ALL {
         let planned_exu = matches!(
             mn.spec().exu,
-            Exu::Scalar | Exu::MatrixSystolic | Exu::MatrixInner | Exu::Vector | Exu::Xlu
+            Exu::Scalar
+                | Exu::MatrixSystolic
+                | Exu::MatrixInner
+                | Exu::Vector
+                | Exu::Xlu
+                | Exu::Lsu
         );
         // fence waits for memory operations: its timing comes with the LSU and DMA
         if !planned_exu || mn == Mnemonic::Fence {
             continue;
         }
-        // tensor operands far enough apart not to share registers or banks; everything else
-        // even, as branch and jump offsets must be
+        // tensor operands far enough apart not to share registers or banks; 12-bit immediates
+        // in whole registers' worth of vload/vstore offset; everything else even, as branch and
+        // jump offsets must be
         let vals: Vec<_> = (mn.spec().operands.iter().zip(0..))
             .map(|(o, i)| {
                 let v = match o.kind {
                     OperandKind::MReg | OperandKind::MRegPair => 2 + 4 * i,
+                    OperandKind::Imm12 => 8,
                     kind => (kind.range().1 - 1).min(2),
                 };
                 (o.name, v)
@@ -298,6 +366,6 @@ fn plans_match_footprints() {
         }
         planned += 1;
     }
-    // scalar (less fence), MXU, VPU, XLU
-    assert_eq!(planned, 39 + 14 + 29 + 1);
+    // scalar (less fence), MXU, VPU, XLU, LSU
+    assert_eq!(planned, 39 + 14 + 29 + 1 + 11);
 }

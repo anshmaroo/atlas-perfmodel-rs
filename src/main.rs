@@ -6,12 +6,28 @@
 
 use std::process::ExitCode;
 
-use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks};
-use npu_model_rs::isa::{Imm12, Instruction as I, acc, e, m, mp, w};
+use npu_model_rs::hardware::core::{Core, CoreConfig, FunctionalModel, Interlocks};
+use npu_model_rs::hardware::exu::ScalarRegs;
+use npu_model_rs::isa::{Imm12, Instruction as I, XReg, acc, e, m, mp, w};
+
+// Stands in for the functional model (isa_definition) until it exists. It executes nothing, so a
+// program that forms an address from a register (any LSU instruction) can't be timed yet.
+struct NoFunctionalModel;
+
+impl ScalarRegs for NoFunctionalModel {
+    fn xreg(&self, r: XReg) -> u32 {
+        panic!("addressing needs {r}, and the functional model (isa_definition) isn't written yet")
+    }
+}
+
+impl FunctionalModel for NoFunctionalModel {
+    fn execute(&mut self, _: &I) {}
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (flags, paths): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
+    let (flags, paths): (Vec<&String>, Vec<&String>) =
+        args.iter().partition(|a| a.starts_with("--"));
     if flags.iter().any(|f| *f != "--interlocked") || paths.len() > 1 {
         eprintln!("usage: npu-model-rs [program.bin] [--interlocked]");
         return ExitCode::FAILURE;
@@ -28,13 +44,15 @@ fn main() -> ExitCode {
         None => example(),
     };
 
-    let mut core = Core::new(CoreConfig { interlocks, ..CoreConfig::default(32) });
+    let cfg = CoreConfig { interlocks, ..CoreConfig::default(32) };
+    let mut core = Core::new(cfg, NoFunctionalModel);
     if let Err(err) = core.load(&program) {
         eprintln!("{err}");
         return ExitCode::FAILURE;
     }
     let mut cycles = 0;
-    println!("{:>5} {:>6} {:>6} {:>6} {:>6}  instruction", "pc", "ready", "issued", "stall", "done");
+    let (pc, ready, at, stall, done) = ("pc", "ready", "issued", "stall", "done");
+    println!("{pc:>5} {ready:>6} {at:>6} {stall:>6} {done:>6}  instruction");
     while let Some(step) = core.step() {
         match step {
             Ok(i) => {

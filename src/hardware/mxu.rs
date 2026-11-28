@@ -1,4 +1,6 @@
-use crate::hardware::exu::{Access, ExecutionUnit, Plan, Resource, Window};
+use crate::hardware::exu::{
+    Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window,
+};
 use crate::isa::{Acc, EReg, Exu, Instruction, MReg, MRegPair, Mxu, RegFile, RegRef, WBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +151,10 @@ impl MatrixUnit {
 }
 
 impl ExecutionUnit for MatrixUnit {
-    fn plan(&self, insn: &Instruction) -> Vec<Plan> {
+    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, self.exu(), "{insn} does not issue to {:?}", self.which);
         use Instruction as I;
-        match *insn {
+        Ok(match *insn {
             I::VmatpushWeightMxu0 { vd, vs1 } | I::VmatpushWeightMxu1 { vd, vs1 } => {
                 self.single_push(|port| self.push_weight(vd, vs1, port))
             }
@@ -176,7 +178,7 @@ impl ExecutionUnit for MatrixUnit {
                 vec![self.pop(vs2, &pair(vd), None)]
             }
             _ => unimplemented!("no MXU timing for {insn}"),
-        }
+        })
     }
 }
 

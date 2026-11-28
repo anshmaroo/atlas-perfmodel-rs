@@ -1,4 +1,6 @@
-use crate::hardware::exu::{Access, ExecutionUnit, Plan, Resource, Window};
+use crate::hardware::exu::{
+    Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window,
+};
 use crate::isa::{EReg, Exu, Instruction, MReg, MRegPair, RegFile, RegRef};
 
 
@@ -199,12 +201,12 @@ impl VectorUnit {
 }
 
 impl ExecutionUnit for VectorUnit {
-    fn plan(&self, insn: &Instruction) -> Vec<Plan> {
+    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Vector, "{insn} does not issue to the VPU");
         use Instruction as I;
         use LaneBox as L;
         let c = &self.cfg;
-        match *insn {
+        Ok(match *insn {
             I::VaddBf16 { vd, vs1, vs2 } | I::VsubBf16 { vd, vs1, vs2 } => {
                 self.binary(vd, vs1, vs2, L::AddSub)
             }
@@ -239,7 +241,7 @@ impl ExecutionUnit for VectorUnit {
             I::VliCol { vd, .. } | I::VliOne { vd, .. } => self.vli(&[mreg(vd)]),
 
             _ => unimplemented!("no VPU timing for {insn}"),
-        }
+        })
     }
 }
 

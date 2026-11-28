@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::hardware::exu::{Loc, Plan, Resource, Window};
+use crate::hardware::vmem::VmemConfig;
 
 // an issued instruction, numbered in program order
 pub type InsnId = u64;
@@ -70,11 +71,14 @@ impl fmt::Display for Hazard {
 
 #[derive(Clone, Debug)]
 pub struct Scoreboard {
-    // live accesses per location in program order
-    data: HashMap<Loc, Vec<DataBooking>>,
+    // live register accesses per register, in program order
+    regs: HashMap<Loc, Vec<DataBooking>>,
+    // live memory accesses, in program order, found by overlap
+    mem: Vec<DataBooking>,
     // when each resource is taken
     hw: HashMap<Resource, Timeline>,
     mrf_banks: u8,
+    vmem: VmemConfig,
 }
 
 // a committed access kept for later data checks
@@ -83,14 +87,23 @@ struct DataBooking {
     id: InsnId,
     // issue cycle, window is relative to it
     t: u64,
+    loc: Loc,
     write: bool,
     win: Window,
 }
 
 impl Scoreboard {
-    pub fn new(mrf_banks: u8) -> Self {
+    pub fn new(mrf_banks: u8, vmem: VmemConfig) -> Self {
         assert!(mrf_banks > 0, "the MRF has at least one bank");
-        Self { data: HashMap::new(), hw: HashMap::new(), mrf_banks }
+        Self { regs: HashMap::new(), mem: Vec::new(), hw: HashMap::new(), mrf_banks, vmem }
+    }
+
+    // live accesses that might share something with "loc" 
+    fn earlier(&self, loc: Loc) -> &[DataBooking] {
+        match loc {
+            Loc::Reg(_) => self.regs.get(&loc).map_or(&[], Vec::as_slice),
+            Loc::Mem { .. } => &self.mem,
+        }
     }
 
     // everything the proposed instruction's "plan" would clash with if issued at "t"
@@ -98,23 +111,23 @@ impl Scoreboard {
     pub fn conflicts(&self, plan: &Plan, t: u64) -> Vec<Hazard> {
         let mut hazards = Vec::new();
         for a in &plan.accesses {
-            for b in self.data.get(&key(a.loc)).into_iter().flatten() {
+            for b in self.earlier(a.loc) {
                 let Some(dep) = dep(b.write, a.write) else { continue };
-                let (clear_from, row) = clear_from(b.t, &b.win, &a.win);
-                if t < clear_from {
+                let Some(c) = clash(b.t, (b.loc, &b.win), (a.loc, &a.win)) else { continue };
+                if t < c.clear_from {
                     hazards.push(Hazard::Data {
                         loc: a.loc,
-                        row,
+                        row: c.row,
                         dep,
                         earlier: Some(b.id),
-                        at: t + u64::from(a.win.first(row)),
-                        until: b.t + u64::from(b.win.last(row)),
-                        clear_from,
+                        at: t + u64::from(a.win.first(c.row)),
+                        until: b.t + u64::from(b.win.last(c.earlier_row)),
+                        clear_from: c.clear_from,
                     });
                 }
             }
         }
-        for (res, at, len) in hw_bookings(plan, t, self.mrf_banks) {
+        for (res, at, len) in hw_bookings(plan, t, self.mrf_banks, self.vmem) {
             if let Some((cycle, end, holder)) = self.hw.get(&res).and_then(|tl| tl.clash(at, len)) {
                 // issued "end - at" later. booking starts after the holder's span ends
                 push_structural(&mut hazards, res, cycle, Some(holder), t + (end - at));
@@ -127,29 +140,28 @@ impl Scoreboard {
     pub fn self_conflicts(&self, plan: &Plan) -> Vec<Hazard> {
         let mut hazards = Vec::new();
         for (i, w) in plan.accesses.iter().enumerate().filter(|(_, a)| a.write) {
-            // every read of the location and any write before this one
-            let earlier = (plan.accesses.iter().enumerate())
-                .filter(|&(j, e)| e.loc == w.loc && (!e.write || j < i));
+            // every read of what it writes and any write before this one
+            let earlier = (plan.accesses.iter().enumerate()).filter(|&(j, e)| !e.write || j < i);
             for (_, e) in earlier {
-                let (clear_from, row) = clear_from(0, &e.win, &w.win);
+                let Some(c) = clash(0, (e.loc, &e.win), (w.loc, &w.win)) else { continue };
                 // an instruction takes its operands before its result lands, so it may write a
                 // row in the cycle it reads it ("addi x1, x1, 1"), but not before
                 let latest = if e.write { 0 } else { 1 };
-                if clear_from > latest {
+                if c.clear_from > latest {
                     hazards.push(Hazard::Data {
                         loc: w.loc,
-                        row,
+                        row: c.row,
                         dep: if e.write { Dep::Waw } else { Dep::War },
                         earlier: None,
-                        at: u64::from(w.win.first(row)),
-                        until: u64::from(e.win.last(row)),
+                        at: u64::from(w.win.first(c.row)),
+                        until: u64::from(e.win.last(c.earlier_row)),
                         clear_from: u64::MAX,
                     });
                 }
             }
         }
         let mut taken: HashMap<Resource, Timeline> = HashMap::new();
-        for (res, at, len) in hw_bookings(plan, 0, self.mrf_banks) {
+        for (res, at, len) in hw_bookings(plan, 0, self.mrf_banks, self.vmem) {
             let tl = taken.entry(res).or_default();
             match tl.clash(at, len) {
                 Some((cycle, _, _)) => push_structural(&mut hazards, res, cycle, None, u64::MAX),
@@ -174,9 +186,7 @@ impl Scoreboard {
     }
 
     // first cycle from "from" where the instruction issues, and the plan it takes. At each cycle
-    // the hardware picks the first plan whose hardware is free (alternatives differ only in
-    // hardware, like which port or slot), else the first plan, and issues unless one of that
-    // plan's hazards stalls. Hazards that don't stall are left for the caller.
+    // the hardware picks the first plan whose hardware is free 
     // typical stall functions:
     //   - interlocked fully: true
     //   - statically scheduled: false
@@ -207,20 +217,25 @@ impl Scoreboard {
     // should be called first
     pub fn commit(&mut self, plan: &Plan, t: u64, id: InsnId) {
         for a in &plan.accesses {
-            let booking = DataBooking { id, t, write: a.write, win: a.win };
-            self.data.entry(key(a.loc)).or_default().push(booking);
+            let booking = DataBooking { id, t, loc: a.loc, write: a.write, win: a.win };
+            match a.loc {
+                Loc::Reg(_) => self.regs.entry(a.loc).or_default().push(booking),
+                Loc::Mem { .. } => self.mem.push(booking),
+            }
         }
-        for (res, at, len) in hw_bookings(plan, t, self.mrf_banks) {
+        for (res, at, len) in hw_bookings(plan, t, self.mrf_banks, self.vmem) {
             self.hw.entry(res).or_default().book(at, len, id);
         }
     }
 
     // remove all plans that end before "now"
     pub fn retire(&mut self, now: u64) {
-        self.data.retain(|_, bookings| {
-            bookings.retain(|b| b.t + u64::from(b.win.end()) >= now);
+        let live = |b: &DataBooking| b.t + u64::from(b.win.end()) >= now;
+        self.regs.retain(|_, bookings| {
+            bookings.retain(live);
             !bookings.is_empty()
         });
+        self.mem.retain(live);
         self.hw.retain(|_, tl| {
             tl.retire(now);
             !tl.0.is_empty()
@@ -266,11 +281,18 @@ impl Timeline {
     }
 }
 
-// Every (resource, first cycle, cycles) "plan" takes when issued at "t"
-fn hw_bookings(plan: &Plan, t: u64, mrf_banks: u8) -> impl Iterator<Item = (Resource, u64, u64)> {
+// Every (resource, first cycle, cycles) "plan" takes when issued at "t". An access takes each
+// resource it goes through, and the MRF or VMEM bank it lands in, once per row
+fn hw_bookings(
+    plan: &Plan,
+    t: u64,
+    mrf_banks: u8,
+    vmem: VmemConfig,
+) -> impl Iterator<Item = (Resource, u64, u64)> {
     let streams = plan.accesses.iter().flat_map(move |a| {
-        let bank = Resource::mrf_bank_port(a.loc, a.write, mrf_banks);
-        a.via.iter().copied().chain(bank).flat_map(move |res| {
+        let mrf_bank = Resource::mrf_bank_port(a.loc, a.write, mrf_banks);
+        let vmem_bank = Resource::vmem_bank(a.loc, &vmem);
+        a.via.iter().copied().chain(mrf_bank).chain(vmem_bank).flat_map(move |res| {
             // rows back to back make one span
             let (spans, len) = if a.win.stride == 1 { (1, a.win.rows) } else { (a.win.rows, 1) };
             (0..spans).map(move |r| (res, t + u64::from(a.win.first(r)), u64::from(len)))
@@ -280,14 +302,70 @@ fn hw_bookings(plan: &Plan, t: u64, mrf_banks: u8) -> impl Iterator<Item = (Reso
     streams.chain(holds)
 }
 
-// first issue cycle at which "later" touches every row it shares with "earlier" 
-// after "earlier" is done with it, and the row that sets it
-fn clear_from(earlier_t: u64, earlier: &Window, later: &Window) -> (u64, u32) {
-    let need = |r: u32| {
-        (earlier_t + u64::from(earlier.last(r)) + 1).saturating_sub(u64::from(later.first(r)))
+// what "later" shares with "earlier": the first issue cycle at which "later" touches every shared
+// row strictly after "earlier" is done with it, and the rows that set it
+struct Clash {
+    clear_from: u64,
+    // later's row, and the earlier row it meets
+    row: u32,
+    earlier_row: u32,
+}
+
+// The rows two accesses share. When rows line up one to one, later's rows lo..=hi meet earlier's
+// row + shift, and both sides are linear in the row, so the end rows decide. Otherwise compare
+// later's first shared row against earlier's last, which is conservative.
+enum Shared {
+    Aligned { lo: u32, hi: u32, shift: i64 },
+    Unaligned { row: u32, earlier_row: u32 },
+}
+
+fn shared(earlier: (Loc, &Window), later: (Loc, &Window)) -> Option<Shared> {
+    match (earlier.0, later.0) {
+        (Loc::Reg(a), Loc::Reg(b)) => (a == b).then(|| Shared::Aligned {
+            lo: 0,
+            hi: earlier.1.rows.min(later.1.rows) - 1,
+            shift: 0,
+        }),
+        (
+            Loc::Mem { mem: e_mem, start: e_start, len: e_len },
+            Loc::Mem { mem: l_mem, start: l_start, len: l_len },
+        ) => {
+            // the bytes both touch; each access splits its range evenly across its rows
+            let (lo, hi) = (e_start.max(l_start), (e_start + e_len).min(l_start + l_len));
+            if e_mem != l_mem || lo >= hi {
+                return None;
+            }
+            let e_row = e_len / u64::from(earlier.1.rows);
+            let l_row = l_len / u64::from(later.1.rows);
+            let row = |start: u64, size: u64, byte: u64| ((byte - start) / size) as u32;
+            Some(if e_row == l_row && l_start.abs_diff(e_start) % l_row == 0 {
+                Shared::Aligned {
+                    lo: row(l_start, l_row, lo),
+                    hi: row(l_start, l_row, hi - 1),
+                    shift: (l_start as i64 - e_start as i64) / l_row as i64,
+                }
+            } else {
+                let (row, earlier_row) = (row(l_start, l_row, lo), row(e_start, e_row, hi - 1));
+                Shared::Unaligned { row, earlier_row }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn clash(earlier_t: u64, earlier: (Loc, &Window), later: (Loc, &Window)) -> Option<Clash> {
+    let meet = |row: u32, earlier_row: u32| {
+        let done = earlier_t + u64::from(earlier.1.last(earlier_row)) + 1;
+        Clash { clear_from: done.saturating_sub(u64::from(later.1.first(row))), row, earlier_row }
     };
-    let last = earlier.rows.min(later.rows) - 1;
-    if need(last) > need(0) { (need(last), last) } else { (need(0), 0) }
+    Some(match shared(earlier, later)? {
+        Shared::Aligned { lo, hi, shift } => {
+            let earlier_row = |r: u32| (i64::from(r) + shift) as u32;
+            let (first, last) = (meet(lo, earlier_row(lo)), meet(hi, earlier_row(hi)));
+            if last.clear_from > first.clear_from { last } else { first }
+        }
+        Shared::Unaligned { row, earlier_row } => meet(row, earlier_row),
+    })
 }
 
 fn dep(earlier_write: bool, later_write: bool) -> Option<Dep> {
@@ -319,10 +397,3 @@ fn push_structural(
     hazards.push(Hazard::Structural { res, cycle, holder, clear_from: clear });
 }
 
-// registers are looked up exactly
-fn key(loc: Loc) -> Loc {
-    match loc {
-        Loc::Reg(_) => loc,
-        Loc::Mem { .. } => unimplemented!("the scoreboard doesn't track memory ranges yet"),
-    }
-}

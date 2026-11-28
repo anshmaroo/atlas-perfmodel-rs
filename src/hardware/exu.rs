@@ -1,7 +1,8 @@
 use std::fmt;
 
+use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::LaneBox;
-use crate::isa::{Exu, Instruction, Mxu, RegFile, RegRef};
+use crate::isa::{Exu, Instruction, Mxu, RegFile, RegRef, XReg};
 
 
 // window in which a location is accessed
@@ -49,6 +50,9 @@ pub enum Resource {
     // unit's request ports into the MRF
     MrfReadPort(Exu, u8),
     MrfWritePort(Exu, u8),
+    // unit's ports into VMEM
+    VmemReadPort(Exu, u8),
+    VmemWritePort(Exu, u8),
     // MXU accumulator load path
     AccLoadPath(Mxu),
     // acc buffer's SRAM ports (1R1W per buffer)
@@ -63,6 +67,8 @@ pub enum Resource {
     // an MRF bank SRAM ports (1R1W per bank)
     MrfBankRead(u8),
     MrfBankWrite(u8),
+    // a VMEM bank: one SRAM port, one read or write a cycle
+    VmemBank(u8),
 }
 
 impl Resource {
@@ -72,6 +78,14 @@ impl Resource {
                 let bank = idx % mrf_banks;
                 Some(if write { Self::MrfBankWrite(bank) } else { Self::MrfBankRead(bank) })
             }
+            _ => None,
+        }
+    }
+
+    // the bank a VMEM access lands in. An access stays in one bank (the LSU requires it)
+    pub fn vmem_bank(loc: Loc, vmem: &VmemConfig) -> Option<Self> {
+        match loc {
+            Loc::Mem { mem: Memory::Vmem, start, .. } => Some(Self::VmemBank(vmem.bank(start))),
             _ => None,
         }
     }
@@ -96,17 +110,20 @@ impl From<RegRef> for Loc {
     }
 }
 
+impl fmt::Display for Memory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Vmem => "vmem",
+            Self::Dram => "dram",
+        })
+    }
+}
+
 impl fmt::Display for Loc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Reg(reg) => reg.fmt(f),
-            Self::Mem { mem, start, len } => {
-                let name = match mem {
-                    Memory::Vmem => "vmem",
-                    Memory::Dram => "dram",
-                };
-                write!(f, "{name}[{start:#x}..{:#x}]", start + len)
-            }
+            Self::Mem { mem, start, len } => write!(f, "{mem}[{start:#x}..{:#x}]", start + len),
         }
     }
 }
@@ -176,8 +193,26 @@ impl From<Vec<Access>> for Plan {
     }
 }
 
+// scalar register values at issue, read from architectural state
+pub trait ScalarRegs {
+    fn xreg(&self, r: XReg) -> u32;
+}
+
+// why a unit can't plan an instruction
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    // an access the hardware rejects (asserts on)
+    BadAddress { mem: Memory, addr: u64, why: &'static str },
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadAddress { mem, addr, why } => write!(f, "{mem} address {addr:#x} {why}"),
+        }
+    }
+}
+
 pub trait ExecutionUnit {
-    // the plans `insn` can run with, in preference order. Alternatives differ only in the
-    // hardware they take (which port or slot), never in what they touch or when
-    fn plan(&self, insn: &Instruction) -> Vec<Plan>;
+    fn plan(&self, insn: &Instruction, regs: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError>;
 }

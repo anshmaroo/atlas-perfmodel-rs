@@ -1,5 +1,7 @@
 
-use crate::hardware::exu::{Access, ExecutionUnit, Plan, Resource, Window};
+use crate::hardware::exu::{
+    Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window,
+};
 use crate::isa::{Exu, Instruction, MReg, RegFile, RegRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +49,10 @@ impl CrossLaneUnit {
 }
 
 impl ExecutionUnit for CrossLaneUnit {
-    fn plan(&self, insn: &Instruction) -> Vec<Plan> {
+    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Xlu, "{insn} does not issue to the XLU");
         match *insn {
-            Instruction::VtrposeXlu { vd, vs1 } => vec![self.transpose(vd, vs1)],
+            Instruction::VtrposeXlu { vd, vs1 } => Ok(vec![self.transpose(vd, vs1)]),
             _ => unimplemented!("no XLU timing for {insn}"),
         }
     }
