@@ -6,6 +6,7 @@ use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Plan, Resource};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard, Scoreboard};
 use npu_model_rs::hardware::vpu::{VectorUnit, VpuConfig};
+use npu_model_rs::hardware::xlu::{CrossLaneUnit, XluConfig};
 use npu_model_rs::isa::{
     Exu, Imm12, Imm16, Instruction as I, Mnemonic, Mxu, OperandKind, RegFile, RegRef, acc, e, m,
     mp, w, x,
@@ -21,6 +22,7 @@ fn plans(insn: I) -> Vec<Plan> {
         Exu::MatrixSystolic => mxu(Mxu::Mxu0).plan(&insn),
         Exu::MatrixInner => mxu(Mxu::Mxu1).plan(&insn),
         Exu::Vector => VectorUnit::new(VpuConfig::default(ROWS)).plan(&insn),
+        Exu::Xlu => CrossLaneUnit::new(XluConfig::default(ROWS)).plan(&insn),
         other => panic!("no unit planned for {other:?}"),
     }
 }
@@ -78,6 +80,7 @@ fn gap_table() {
     let unpack = |d, s| I::VunpackFp8Bf16 { vd: mp(d), vs2: m(s), es1: e(1) };
     let vli_all = |d| I::VliAll { vd: mp(d), imm };
     let vli_col = |d| I::VliCol { vd: m(d), imm };
+    let trpose = |d, s| I::VtrposeXlu { vd: m(d), vs1: m(s) };
     let one = Imm12::new(1).unwrap();
     let xaddi = |d, s| I::Addi { rd: x(d), rs1: x(s), imm: one };
     let xadd = |d, a, b| I::Add { rd: x(d), rs1: x(a), rs2: x(b) };
@@ -125,6 +128,11 @@ fn gap_table() {
         ("vpu unpack -> unary on its result", unpack(0, 2), exp(4, 0), 4),
         ("vpu writes to bank 0 (m0, m32)", exp(0, 2), rcp(32, 6), 32),
         ("vpu vli.all -> vli.col, same box", vli_all(0), vli_col(4), 64),
+        ("xlu -> xlu [RTL 66]", trpose(0, 1), trpose(2, 3), 64),
+        ("xlu -> vpu reading its result", trpose(4, 1), exp(6, 4), 35),
+        ("vpu -> xlu reading its result", exp(0, 2), trpose(8, 0), 2),
+        ("mxu0 pop -> xlu reading its result", pop0(8, 0), trpose(10, 8), 1),
+        ("xlu and vpu reading bank 4 (m4, m36)", trpose(8, 4), exp(10, 36), 33),
         ("alu -> alu reading its result", xaddi(1, 1), xadd(2, 1, 1), 1),
         ("alu -> alu overwriting its source", xadd(2, 1, 1), xaddi(1, 3), 1),
         ("seli -> vpack scaling by it", seli(1), pack_e(0, 2, 1), 1),
@@ -259,7 +267,7 @@ fn plans_match_footprints() {
     for &mn in Mnemonic::ALL {
         let planned_exu = matches!(
             mn.spec().exu,
-            Exu::Scalar | Exu::MatrixSystolic | Exu::MatrixInner | Exu::Vector
+            Exu::Scalar | Exu::MatrixSystolic | Exu::MatrixInner | Exu::Vector | Exu::Xlu
         );
         // fence waits for memory operations: its timing comes with the LSU and DMA
         if !planned_exu || mn == Mnemonic::Fence {
@@ -290,6 +298,6 @@ fn plans_match_footprints() {
         }
         planned += 1;
     }
-    // scalar (less fence), MXU, VPU
-    assert_eq!(planned, 39 + 14 + 29);
+    // scalar (less fence), MXU, VPU, XLU
+    assert_eq!(planned, 39 + 14 + 29 + 1);
 }

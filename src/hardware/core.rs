@@ -12,6 +12,7 @@ use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
 use crate::hardware::scoreboard::{Hazard, InsnId, Scoreboard};
 use crate::hardware::vpu::{VectorUnit, VpuConfig};
+use crate::hardware::xlu::{CrossLaneUnit, XluConfig};
 use crate::isa::{Exu, Instruction, Mxu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct CoreConfig {
     pub mxu0: MxuConfig,
     pub mxu1: MxuConfig,
     pub vpu: VpuConfig,
+    pub xlu: XluConfig,
 }
 
 impl CoreConfig {
@@ -55,6 +57,7 @@ impl CoreConfig {
             mxu0: MxuConfig::default(Mxu::Mxu0, rows),
             mxu1: MxuConfig::default(Mxu::Mxu1, rows),
             vpu: VpuConfig::default(rows),
+            xlu: XluConfig::default(rows),
         }
     }
 }
@@ -127,6 +130,7 @@ pub struct Core {
     mxu0: MatrixUnit,
     mxu1: MatrixUnit,
     vpu: VectorUnit,
+    xlu: CrossLaneUnit,
     sb: Scoreboard,
     // first cycle the next instruction may issue
     next_issue: u64,
@@ -143,6 +147,7 @@ impl Core {
             mxu0: MatrixUnit::new(Mxu::Mxu0, cfg.mxu0),
             mxu1: MatrixUnit::new(Mxu::Mxu1, cfg.mxu1),
             vpu: VectorUnit::new(cfg.vpu),
+            xlu: CrossLaneUnit::new(cfg.xlu),
             sb: Scoreboard::new(cfg.mrf_banks),
             next_issue: 0,
             next_id: 0,
@@ -217,7 +222,8 @@ impl Core {
             Exu::Vector => Some(&self.vpu),
             Exu::MatrixSystolic => Some(&self.mxu0),
             Exu::MatrixInner => Some(&self.mxu1),
-            Exu::Xlu | Exu::Dma | Exu::Lsu => None,
+            Exu::Xlu => Some(&self.xlu),
+            Exu::Dma | Exu::Lsu => None,
         }
     }
 }

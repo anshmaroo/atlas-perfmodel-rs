@@ -58,6 +58,8 @@ pub enum Resource {
     WeightWrite(Mxu),
     // VPU lane box: takes one row a cycle, from either slot. Booked as a hold
     LaneBox(LaneBox),
+    // XLU transpose buffer: one tile at a time, from its first row in to its last row out
+    XluBuffer,
     // an MRF bank SRAM ports (1R1W per bank)
     MrfBankRead(u8),
     MrfBankWrite(u8),

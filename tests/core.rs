@@ -175,8 +175,8 @@ fn ecall_halts_without_waiting_out_a_delay() {
 
 #[test]
 fn unsupported_and_illegal_instructions() {
-    let err = core(Interlocks::ALL).run(&[I::VtrposeXlu { vd: m(0), vs1: m(1) }]).unwrap_err();
-    assert_eq!(err.to_string(), "#0 vtrpose.xlu m0, m1: no Xlu unit modeled yet");
+    let err = core(Interlocks::ALL).run(&[I::Lw { rd: x(1), imm: imm(0), rs1: x(2) }]).unwrap_err();
+    assert_eq!(err.to_string(), "#0 lw x1, 0, x2: no Lsu unit modeled yet");
     // m2 and m34 share bank 2: no stall lets vadd read both in the same cycle
     let vadd = I::VaddBf16 { vd: mp(0), vs1: mp(2), vs2: mp(34) };
     let err = core(Interlocks::ALL).run(&[vadd]).unwrap_err();
