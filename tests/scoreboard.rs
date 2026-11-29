@@ -186,6 +186,7 @@ fn gap_table() {
         ("mxu0 pop -> xlu reading its result", pop0(8, 0), trpose(10, 8), 1),
         ("xlu and vpu reading bank 4 (m4, m36)", trpose(8, 4), exp(10, 36), 33),
         ("lw -> alu using its result", lw(1, 2), xadd(3, 1, 1), 4),
+        ("lw -> lw [one load in flight]", lw(1, 2), lw(3, 4), 3),
         ("vload -> vpu reading its result", vload(4, 1), exp(6, 4), 4),
         ("vpu -> vstore of its result", exp(0, 2), vstore(0, 1), 2),
         ("vload -> vload [RTL 35]", vload(4, 1), vload(6, 1), 32),
@@ -273,6 +274,23 @@ fn hazards_name_the_clash() {
             },
         ]
     );
+}
+
+#[test]
+fn scalar_writeback_shares_one_port() {
+    let zero = Imm12::new(0).unwrap();
+    let addi = |rd| plans(I::Addi { rd: x(rd), rs1: x(0), imm: zero });
+    let port = |res| Hazard::Structural { res, cycle: 3, holder: Some(0), clear_from: 4 };
+    // a load writes back at 3, so nothing issuing at 3 may write a scalar register
+    let sb = after(I::Lw { rd: x(1), imm: zero, rs1: x(2) });
+    assert_eq!(sb.conflicts(&addi(5)[0], 3), [port(Resource::XrfWritePort)]);
+    // writes to x0 don't use the port
+    assert!(sb.conflicts(&addi(0)[0], 3).is_empty());
+    // a seld's writeback takes both register files' ports
+    let sb = after(I::Seld { rd: e(1), imm: zero, rs1: x(2) });
+    let seli = plans(I::Seli { rd: e(2), imm: zero });
+    assert_eq!(sb.conflicts(&seli[0], 3), [port(Resource::ErfWritePort)]);
+    assert_eq!(sb.conflicts(&addi(5)[0], 3), [port(Resource::XrfWritePort)]);
 }
 
 #[test]
@@ -371,8 +389,7 @@ fn plans_match_footprints() {
                 | Exu::Lsu
                 | Exu::Dma
         );
-        // fence waits for memory operations: its timing comes with the LSU and DMA
-        if !planned_exu || mn == Mnemonic::Fence {
+        if !planned_exu {
             continue;
         }
         // tensor operands far enough apart not to share registers or banks; 12-bit immediates
@@ -402,6 +419,6 @@ fn plans_match_footprints() {
         }
         planned += 1;
     }
-    // scalar (less fence), MXU, VPU, XLU, LSU, DMA
-    assert_eq!(planned, 39 + 14 + 29 + 1 + 11 + 4);
+    // scalar, MXU, VPU, XLU, LSU, DMA
+    assert_eq!(planned, 40 + 14 + 29 + 1 + 11 + 4);
 }

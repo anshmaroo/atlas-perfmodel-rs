@@ -16,6 +16,7 @@ use crate::hardware::scoreboard::{Hazard, InsnId, Scoreboard};
 use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::{VectorUnit, VpuConfig};
 use crate::hardware::xlu::{CrossLaneUnit, XluConfig};
+use crate::isa::arch_state::Fault;
 use crate::isa::{Exu, Instruction, Mxu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,8 @@ pub struct Issued {
     pub plan: usize,
     // last cycle it uses anything
     pub done: u64,
+    // where it sent control, if it's a taken branch or a jump
+    pub target: Option<u32>,
 }
 
 // a straight-line program's schedule
@@ -99,6 +102,10 @@ pub struct Run {
 pub enum ScheduleError {
     // more instructions than instruction memory holds
     ProgramTooLarge { words: usize, imem_words: u32 },
+    // a branch or jump in a taken branch's delay slot, which the hardware treats as illegal
+    DelaySlot { id: InsnId, insn: Instruction },
+    // the functional model faulted: an access the hardware asserts on
+    Fault { id: InsnId, insn: Instruction, fault: Fault },
     // its unit can't plan it: an address the hardware rejects
     Plan { id: InsnId, insn: Instruction, error: PlanError },
     // every plan clashes with itself: operands the hardware can't serve (the first plan's
@@ -117,6 +124,8 @@ impl fmt::Display for ScheduleError {
             Self::ProgramTooLarge { words, imem_words } => {
                 write!(f, "{words} instructions don't fit in a {imem_words}-word IMEM")
             }
+            Self::DelaySlot { id, insn } => write!(f, "#{id} {insn}: control flow in a delay slot"),
+            Self::Fault { id, insn, fault } => write!(f, "#{id} {insn}: {fault}"),
             Self::Plan { id, insn, error } => write!(f, "#{id} {insn}: {error}"),
             Self::IllegalOperands { id, insn, hazards } => {
                 write!(f, "#{id} {insn}: operands clash with each other: {}", list(hazards))
@@ -130,11 +139,27 @@ impl fmt::Display for ScheduleError {
 
 impl std::error::Error for ScheduleError {}
 
-// The functional model as timing sees it. It applies each instruction to architectural state as
-// the instruction issues, in program order (isa_definition); timing reads scalar registers from
-// that state to form addresses.
+
 pub trait FunctionalModel: ScalarRegs {
-    fn execute(&mut self, insn: &Instruction);
+    // applies `insn`, at word address `pc`, and returns the word address it sends control to if
+    // it's a taken branch or a jump (the core runs its delay slot first), or the fault the
+    // hardware would assert on
+    fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault>;
+}
+
+pub fn transfers_control(insn: &Instruction) -> bool {
+    use Instruction as I;
+    matches!(
+        insn,
+        I::Beq { .. }
+            | I::Bne { .. }
+            | I::Blt { .. }
+            | I::Bge { .. }
+            | I::Bltu { .. }
+            | I::Bgeu { .. }
+            | I::Jal { .. }
+            | I::Jalr { .. }
+    )
 }
 
 pub struct Core<F> {
@@ -215,6 +240,9 @@ impl<F: FunctionalModel> Core<F> {
 
     fn issue(&mut self, Fetched { pc, insn, ready }: Fetched) -> Result<Issued, ScheduleError> {
         let id = self.next_id;
+        if self.fetch.in_delay_slot() && transfers_control(&insn) {
+            return Err(ScheduleError::DelaySlot { id, insn });
+        }
         let all = (self.unit(insn.spec().exu).plan(&insn, &self.state))
             .map_err(|error| ScheduleError::Plan { id, insn, error })?;
         let legal: Vec<usize> =
@@ -239,18 +267,21 @@ impl<F: FunctionalModel> Core<F> {
         if !hazards.is_empty() {
             return Err(ScheduleError::Hazards { id, insn, at, hazards });
         }
+        // the functional model runs at issue, so later instructions see this one's results. It
+        // runs before the timing is committed, so a faulting instruction leaves none behind
+        let target = (self.state.execute(&insn, pc))
+            .map_err(|fault| ScheduleError::Fault { id, insn, fault })?;
+        assert!(target.is_none() || transfers_control(&insn), "{insn} can't redirect control");
         self.sb.commit(&plans[i], at, id);
         self.sb.retire(at);
-        self.fetch.issued(at);
-        // the functional model runs at issue: later instructions see this one's results
-        self.state.execute(&insn);
+        self.fetch.issued(at, target);
 
         let delay = delay(&insn);
         self.next_issue = at + 1 + delay;
         self.next_id += 1;
         self.halted = halts;
         let done = at + u64::from(plans[i].end()).max(delay);
-        Ok(Issued { id, pc, insn, wanted, at, plan: legal[i], done })
+        Ok(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target })
     }
 
     fn unit(&self, exu: Exu) -> &dyn ExecutionUnit {

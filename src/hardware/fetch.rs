@@ -31,13 +31,22 @@ pub struct InstructionFetch {
     imem: Vec<Instruction>,
     pc: u32,
     ready: u64,
+    // a taken branch or jump waiting out its delay slot
+    redirect: Option<Redirect>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Redirect {
+    target: u32,
+    // the cycle the branch issued
+    at: u64,
 }
 
 impl InstructionFetch {
     // empty instruction memory, fetching word 0 from cycle 0
     pub fn new(cfg: FetchConfig) -> Self {
         assert!(cfg.latency > 0, "an instruction can't issue in the cycle it's fetched");
-        Self { cfg, imem: Vec::new(), pc: 0, ready: u64::from(cfg.latency) }
+        Self { cfg, imem: Vec::new(), pc: 0, ready: u64::from(cfg.latency), redirect: None }
     }
 
     // places "program" at word 0
@@ -52,9 +61,23 @@ impl InstructionFetch {
         Some(Fetched { pc: self.pc, insn, ready: self.ready })
     }
 
-    // fetched instruction issued at "at"
-    pub fn issued(&mut self, at: u64) {
-        self.pc += 1;
-        self.ready = at + 1;
+    // whether the next instruction sits in a taken branch's delay slot
+    pub fn in_delay_slot(&self) -> bool {
+        self.redirect.is_some()
+    }
+
+    // The fetched instruction issued at "at", sending control to word "target" if it's a taken
+    // branch or jump. Fetch reads the old PC as the branch issues, so the next instruction (its
+    // delay slot) is already on its way and the target follows it. The target's fetch starts the
+    // cycle after the branch, so with a 1-cycle fetch a taken branch costs nothing beyond its slot.
+    pub fn issued(&mut self, at: u64, target: Option<u32>) {
+        let (pc, ready) = match self.redirect.take() {
+            Some(r) => (r.target, (r.at + 1 + u64::from(self.cfg.latency)).max(at + 1)),
+            None => (self.pc + 1, at + 1),
+        };
+        // the PC wraps within IMEM
+        self.pc = pc % self.cfg.imem_words;
+        self.ready = ready;
+        self.redirect = target.map(|target| Redirect { target, at });
     }
 }

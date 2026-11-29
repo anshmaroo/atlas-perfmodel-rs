@@ -1,4 +1,5 @@
-// Runs a straight-line program through the timing model and prints its schedule.
+// Runs a program through the timing model and the functional model, and reports it the way the
+// Python reference model does.
 //
 //   cargo run                                built-in example program
 //   cargo run -- program.bin                 raw little-endian instruction words
@@ -6,27 +7,14 @@
 
 use std::process::ExitCode;
 
-use npu_model_rs::hardware::core::{Core, CoreConfig, FunctionalModel, Interlocks};
-use npu_model_rs::hardware::exu::ScalarRegs;
-use npu_model_rs::isa::{Imm12, Instruction as I, XReg, acc, e, m, mp, w};
+use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks, Run};
+use npu_model_rs::isa::arch_state::ArchState;
+use npu_model_rs::isa::{Exu, Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
+use tch::Kind;
 
-// Stands in for the functional model (isa_definition) until it exists. It executes nothing, so a
-// program that forms an address from a register (any LSU instruction) can't be timed yet.
-struct NoFunctionalModel;
-
-impl ScalarRegs for NoFunctionalModel {
-    fn xreg(&self, r: XReg) -> u32 {
-        panic!("addressing needs {r}, and the functional model (isa_definition) isn't written yet")
-    }
-
-    fn dma_base(&self) -> u32 {
-        panic!("addressing needs dma.base, and the functional model isn't written yet")
-    }
-}
-
-impl FunctionalModel for NoFunctionalModel {
-    fn execute(&mut self, _: &I) {}
-}
+// Atlas: 32-byte tensor rows, 128 KiB IMEM, 1.5 MiB VMEM, and a 64 GiB DRAM window (as in the RTL
+// simulation; DRAM is stored only where written)
+type Atlas = ArchState<32, 0x2_0000, 0x18_0000, 0x10_0000_0000>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,31 +36,117 @@ fn main() -> ExitCode {
         None => example(),
     };
 
+    let rule = "=".repeat(60);
+    println!("{rule}\nNPU Performance Model - Simulation\n{rule}\n");
+    println!("ISA loaded with {} operations", Mnemonic::COUNT);
+    println!("Program loaded with {} instructions", program.len());
+    println!("\nHardware configured:");
+    println!("  - Fetch width: 1 instruction/cycle (in-order)");
+    let units: Vec<String> = UNITS.iter().map(|(_, ty, name)| format!("'{ty}({name})'")).collect();
+    println!("  - Execution units: [{}]", units.join(", "));
+    println!("  - Bypass runtime errors: False");
+    let rule = "-".repeat(60);
+    println!("\n{rule}\nRunning simulation...\n{rule}");
+
     let cfg = CoreConfig { interlocks, ..CoreConfig::default(32) };
-    let mut core = Core::new(cfg, NoFunctionalModel);
-    if let Err(err) = core.load(&program) {
-        eprintln!("{err}");
-        return ExitCode::FAILURE;
+    let mut core = Core::new(cfg, Atlas::new());
+    let run = match core.run(&program) {
+        Ok(run) => run,
+        Err(err) => {
+            eprintln!("schedule error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    report(&run, core.state());
+    ExitCode::SUCCESS
+}
+
+// the execution units, in the reference model's order: which instructions they take, their type,
+// and their name
+const UNITS: [(Exu, &str, &str); 7] = [
+    (Exu::Scalar, "ScalarUnit", "Scalar0"),
+    (Exu::MatrixSystolic, "MatrixUnit", "Matrix0"),
+    (Exu::MatrixInner, "MatrixUnit", "Matrix1"),
+    (Exu::Vector, "VectorUnit", "Vector0"),
+    (Exu::Xlu, "CrossLaneUnit", "XLU"),
+    (Exu::Dma, "DmaUnit", "DMA0"),
+    (Exu::Lsu, "LoadStoreUnit", "LSU"),
+];
+
+// The reference model's summary. It counts what the issue stage launched (not ecall or ebreak,
+// which halt instead); dma.wait retires in the issue stage without reaching a unit, and a unit is
+// busy while it has work in flight, except that a delay keeps the scalar unit idle.
+fn report(run: &Run, state: &Atlas) {
+    let launched: Vec<_> =
+        (run.issued.iter()).filter(|i| !matches!(i.insn, I::Ecall {} | I::Ebreak {})).collect();
+    let cycles = run.cycles;
+    let ratio = |n: u64| if cycles > 0 { n as f64 / cycles as f64 } else { 0.0 };
+
+    println!("\nSimulation Complete!");
+    println!("\n{:<30} {:>15}", "Metric", "Value");
+    println!("{}", "-".repeat(45));
+    println!("{:<30} {:>15}", "Total Cycles", cycles);
+    println!("{:<30} {:>15}", "Instructions Completed", launched.len());
+    println!("{:<30} {:>15.3}", "IPC (Instr per Cycle)", ratio(launched.len() as u64));
+    println!("{:<30} {:>15}", "Suppressed Runtime Errors", 0);
+
+    println!("\nExecution Unit Utilization");
+    println!("{}", "-".repeat(45));
+    for (exu, _, name) in UNITS {
+        let mine: Vec<_> = (launched.iter())
+            .filter(|i| i.insn.spec().exu == exu && !matches!(i.insn, I::DmaWait { .. }))
+            .collect();
+        let mut busy: Vec<(u64, u64)> = (mine.iter())
+            .filter(|i| !matches!(i.insn, I::Delay { .. }))
+            .map(|i| (i.at, i.done))
+            .collect();
+        let busy = covered(&mut busy);
+        println!("  {name}:");
+        println!("    Instructions: {}", mine.len());
+        println!("    Busy Cycles:  {busy}");
+        println!("    Utilization:  {:.1}%", 100.0 * ratio(busy));
     }
-    let mut cycles = 0;
-    let (pc, ready, at, stall, done) = ("pc", "ready", "issued", "stall", "done");
-    println!("{pc:>5} {ready:>6} {at:>6} {stall:>6} {done:>6}  instruction");
-    while let Some(step) = core.step() {
-        match step {
-            Ok(i) => {
-                let stall = i.at - i.wanted;
-                let (pc, ready, at, done, insn) = (i.pc, i.wanted, i.at, i.done, i.insn);
-                println!("{pc:>5} {ready:>6} {at:>6} {stall:>6} {done:>6}  {insn}");
-                cycles = cycles.max(i.done + 1);
-            }
-            Err(err) => {
-                eprintln!("schedule error: {err}");
-                return ExitCode::FAILURE;
-            }
+
+    println!("\nFinal register contents");
+    let xrf: Vec<u32> = (0..32).map(|r| state.read_xrf(r)).collect();
+    println!("XRF: {xrf:?}");
+    for reg in 0..2 {
+        let bytes = state.tensors().read(reg).view_dtype(Kind::Uint8).flatten(0, -1);
+        let bytes = Vec::<u8>::try_from(bytes).expect("a register's bytes");
+        println!("MRF[{reg}]: {}", torch_uint8(&bytes));
+    }
+    println!("\n{}", "=".repeat(60));
+}
+
+// cycles covered by inclusive [start, end] spans
+fn covered(spans: &mut [(u64, u64)]) -> u64 {
+    spans.sort_unstable();
+    let (mut total, mut reached) = (0, 0);
+    for &(start, end) in spans.iter() {
+        let start = start.max(reached);
+        if end + 1 > start {
+            total += end + 1 - start;
+            reached = end + 1;
         }
     }
-    println!("{cycles} cycles");
-    ExitCode::SUCCESS
+    total
+}
+
+// a flat uint8 tensor as PyTorch prints it: over 1000 elements, the first and last three
+fn torch_uint8(bytes: &[u8]) -> String {
+    let shown: Vec<&u8> = if bytes.len() > 1000 {
+        bytes[..3].iter().chain(&bytes[bytes.len() - 3..]).collect()
+    } else {
+        bytes.iter().collect()
+    };
+    let width = shown.iter().map(|b| b.to_string().len()).max().unwrap_or(1);
+    let items: Vec<String> = shown.iter().map(|b| format!("{b:>width$}")).collect();
+    let body = if bytes.len() > 1000 {
+        format!("{},  ..., {}", items[..3].join(", "), items[3..].join(", "))
+    } else {
+        items.join(", ")
+    };
+    format!("tensor([{body}], dtype=torch.uint8)")
 }
 
 // a program binary: instruction words, little-endian

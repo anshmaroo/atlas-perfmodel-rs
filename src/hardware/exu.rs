@@ -71,9 +71,27 @@ pub enum Resource {
     VmemBank(u8),
     // a DMA channel: one transfer at a time
     DmaChannel(u8),
+    // the scalar register file's one write port, shared by issue-stage results and scalar load
+    // writeback (a load's writeback takes it even when the load targets x0 or a scale register)
+    XrfWritePort,
+    // the scale register file's one write port, shared by seli and seld
+    ErfWritePort,
+    // the scalar core tracks one scalar load at a time, from issue until its writeback
+    ScalarLoad,
 }
 
+
 impl Resource {
+    // the write port a register file's writers share, if it has one
+    pub fn reg_write_port(reg: RegRef) -> Option<Self> {
+        match reg.file {
+            // writes to x0 don't use the port
+            RegFile::Xrf if reg.idx != 0 => Some(Self::XrfWritePort),
+            RegFile::Erf => Some(Self::ErfWritePort),
+            _ => None,
+        }
+    }
+
     pub fn mrf_bank_port(loc: Loc, write: bool, mrf_banks: u8) -> Option<Self> {
         match loc {
             Loc::Reg(RegRef { file: RegFile::Mrf, idx }) => {

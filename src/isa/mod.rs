@@ -1,9 +1,11 @@
 // Atlas ISA: operand types, instruction encodings, and the instruction table
 //
 
+pub mod arch_state;
 pub mod encoding;
 pub mod footprint;
 pub mod instructions;
+pub mod isa_definition;
 pub mod operands;
 
 pub use encoding::{Access, BuildError, DecodeError, Exu, Format, InsnSpec, OperandSpec};

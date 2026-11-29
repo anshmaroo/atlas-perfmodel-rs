@@ -5,14 +5,16 @@ use npu_model_rs::hardware::core::{
 use npu_model_rs::hardware::exu::{Loc, Resource, ScalarRegs};
 use npu_model_rs::hardware::dma::{DmaConfig, DramTiming};
 use npu_model_rs::hardware::fetch::FetchConfig;
+use npu_model_rs::isa::arch_state::Fault;
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard};
-use npu_model_rs::isa::{Imm12, Instruction as I, Mxu, XReg, acc, ch, e, m, mp, w, x};
+use npu_model_rs::isa::{BImm, Imm12, Instruction as I, JImm, Mxu, XReg, acc, ch, e, m, mp, w, x};
 
-// Stands in for the functional model: fixed register values, and a record of what it was asked
-// to execute
+// Stands in for the functional model: fixed register values, a script of taken branches as
+// (pc, target) pairs, each used once, and a record of what it was asked to execute
 #[derive(Clone, Default)]
 struct Fixed {
     x: [u32; 32],
+    jumps: Vec<(u32, u32)>,
     executed: Vec<I>,
 }
 
@@ -37,8 +39,10 @@ impl ScalarRegs for Fixed {
 }
 
 impl FunctionalModel for Fixed {
-    fn execute(&mut self, insn: &I) {
+    fn execute(&mut self, insn: &I, pc: u32) -> Result<Option<u32>, Fault> {
         self.executed.push(*insn);
+        let taken = self.jumps.iter().position(|&(from, _)| from == pc);
+        Ok(taken.map(|taken| self.jumps.remove(taken).1))
     }
 }
 
@@ -395,4 +399,62 @@ fn transfers_the_dma_rejects() {
         error(dma_load(1, 5, 3, 0)),
         "#0 dma.load x1, x5, x3, ch0: dram address 0x1010 isn't aligned to a beat"
     );
+}
+
+fn addi(rd: i64) -> I {
+    I::Addi { rd: x(rd), rs1: x(0), imm: imm(rd) }
+}
+
+// the scripted stub decides where branches go; their immediates don't matter here
+fn jal() -> I {
+    I::Jal { rd: x(0), imm: JImm::new(0).unwrap() }
+}
+
+fn beq() -> I {
+    I::Beq { rs1: x(1), rs2: x(2), imm: BImm::new(0).unwrap() }
+}
+
+fn scripted(jumps: &[(u32, u32)]) -> Core<Fixed> {
+    core_with(Interlocks::NONE, Fixed { jumps: jumps.to_vec(), ..Fixed::default() })
+}
+
+fn pcs(run: &Run) -> Vec<u32> {
+    run.issued.iter().map(|i| i.pc).collect()
+}
+
+#[test]
+fn taken_branch_runs_its_delay_slot_then_the_target() {
+    let program = [addi(1), jal(), addi(2), addi(3), addi(4)];
+    let run = scripted(&[(1, 4)]).run(&program).unwrap();
+    // the delay slot (2) runs, 3 is skipped, and the target issues right behind the slot
+    assert_eq!(pcs(&run), [0, 1, 2, 4]);
+    assert_eq!(issue_cycles(&run), [1, 2, 3, 4]);
+    assert_eq!(run.issued[1].target, Some(4));
+}
+
+#[test]
+fn loops_run_until_the_branch_falls_through() {
+    // pc 1 branches back to 0 twice, then falls through to the ecall
+    let program = [addi(1), beq(), addi(2), I::Ecall {}, addi(3)];
+    let run = scripted(&[(1, 0), (1, 0)]).run(&program).unwrap();
+    assert_eq!(pcs(&run), [0, 1, 2, 0, 1, 2, 0, 1, 2, 3]);
+    assert_eq!(issue_cycles(&run), (1..=10).collect::<Vec<_>>());
+}
+
+#[test]
+fn control_flow_in_a_delay_slot_is_illegal() {
+    let err = scripted(&[(0, 3)]).run(&[jal(), beq(), addi(2), addi(3)]).unwrap_err();
+    assert_eq!(err.to_string(), "#1 beq x1, x2, 0: control flow in a delay slot");
+    // after a branch that isn't taken, the next instruction isn't a delay slot
+    assert!(scripted(&[]).run(&[beq(), beq(), addi(2)]).is_ok());
+}
+
+#[test]
+fn a_redirect_refills_a_slower_fetch() {
+    let fetch = FetchConfig { latency: 3, ..FetchConfig::default() };
+    let cfg = CoreConfig { fetch, ..CoreConfig::default(32) };
+    let state = Fixed { jumps: vec![(0, 3)], ..Fixed::default() };
+    let run = Core::new(cfg, state).run(&[jal(), addi(1), addi(2), addi(3)]).unwrap();
+    // the jump issues at 3 and its slot at 4; the target's fetch starts at 4 and takes 3 cycles
+    assert_eq!(issue_cycles(&run), [3, 4, 7]);
 }

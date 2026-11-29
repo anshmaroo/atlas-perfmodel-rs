@@ -45,13 +45,21 @@ impl LoadStoreUnit {
     // reads the word's line, then writes the register back
     fn load(&self, rd: RegRef, word: Loc, rs1: XReg) -> Plan {
         let c = &self.cfg;
-        vec![
+        let writeback = c.scalar_at + c.load_writeback;
+        let port = Resource::reg_write_port(rd).unwrap_or(Resource::XrfWritePort);
+        let accesses = vec![
             Access::read(xreg(rs1), Window::once(0)),
             Access::read(word, Window::once(c.scalar_at))
                 .via(Resource::VmemReadPort(Exu::Lsu, SCALAR)),
-            Access::write(rd, Window::once(c.scalar_at + c.load_writeback)),
-        ]
-        .into()
+            Access::write(rd, Window::once(writeback)).via(port),
+        ];
+        let plan = Plan::from(accesses).hold(Resource::ScalarLoad, 0, writeback);
+        if port == Resource::XrfWritePort {
+            plan
+        } else {
+            // a seld's writeback still takes the scalar register file's port
+            plan.hold(Resource::XrfWritePort, writeback, 1)
+        }
     }
 
     // one masked write
