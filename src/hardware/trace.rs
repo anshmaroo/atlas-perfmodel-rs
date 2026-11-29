@@ -1,7 +1,5 @@
-// Event tracing: where each instruction spends its time, as a pipeline waterfall. Stages come from
-// the plan the core commits, so the trace can't disagree with the timing. Written as a Kanata log
-// for the Konata viewer: one row per dynamic instruction, overlapping stages on separate lanes.
 // event tracing writter as a kanata log for konata viewer
+
 use std::fmt::Write;
 
 use crate::hardware::exu::{Loc, Memory, Plan};
@@ -25,10 +23,7 @@ pub struct Traced {
     pub stages: Vec<Stage>,
 }
 
-// The stages of an instruction fetched over [fetched, ready), issued at `at` with `plan`: fetch,
-// waiting to issue, issue, each access over its window (scalar operand reads happen at issue and
-// are left out), each hold, and compute, derived as running from the first operand arriving to the
-// last result being written.
+// stages of an instruction - compute derived as running from first operand arriving to last result being written
 pub fn stages(insn: &Instruction, plan: &Plan, fetched: u64, ready: u64, at: u64) -> Vec<Stage> {
     let stage = |name: &str, start, end| Stage { name: name.to_owned(), start, end };
     let mut stages = vec![stage("fetch", fetched, ready)];
@@ -66,16 +61,15 @@ pub fn stages(insn: &Instruction, plan: &Plan, fetched: u64, ready: u64, at: u64
         stages.push(stage(&format!("{:?}", h.res), start, start + u64::from(h.len)));
     }
     // a DMA transfer's stages are its whole window; there's no separate compute to show
-    let dma = insn.spec().exu == Exu::Dma;
-    if let (Some(read), Some(write), false) = (first_read, last_write, dma)
-        && read + 1 < write - 1
-    {
-        stages.push(stage("compute", read + 1, write - 1));
+    if let (Some(read), Some(write), false) = (first_read, last_write, insn.spec().exu == Exu::Dma) {
+        if read + 1 < write - 1 {
+            stages.push(stage("compute", read + 1, write - 1));
+        }
     }
     stages
 }
 
-// a Kanata log of `trace`
+// a Kanata log of "trace"
 pub fn kanata(trace: &[Traced]) -> String {
     // (cycle, order within the cycle, line): labels after starts, ends before starts on a cycle,
     // retires last
