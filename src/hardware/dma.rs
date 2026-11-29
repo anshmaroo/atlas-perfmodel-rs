@@ -1,47 +1,33 @@
-use std::cell::Cell;
+use std::cell::RefCell;
 
+use crate::hardware::dram::{Dram, DramModel};
 use crate::hardware::exu::{
     Access, ExecutionUnit, Loc, Memory, Plan, PlanError, Resource, ScalarRegs, Window,
 };
 use crate::hardware::vmem::VmemConfig;
 use crate::isa::{Channel, Exu, Instruction, RegFile, RegRef, XReg};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DramTiming {
-    pub latency: u32,
-    pub cycles_per_beat: u32,
-    pub jitter: u32,
-    pub seed: u64,
-}
-
-impl Default for DramTiming {
-    fn default() -> Self {
-        Self { latency: 46, cycles_per_beat: 23, jitter: 130, seed: 42 }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DmaConfig {
     // bytes a beat moves; DRAM addresses and sizes are whole beats
     pub beat_bytes: u32,
     // largest transfer, in bytes
     pub max_bytes: u32,
-    pub dram: DramTiming,
+    pub dram: Dram,
 }
 
 impl Default for DmaConfig {
     // the RTL: 32-byte beats, up to 4 KiB a transfer
     fn default() -> Self {
-        Self { beat_bytes: 32, max_bytes: 4096, dram: DramTiming::default() }
+        Self { beat_bytes: 32, max_bytes: 4096, dram: Dram::default() }
     }
 }
 
-#[derive(Clone, Debug)]
 pub struct DmaUnit {
     pub cfg: DmaConfig,
     pub vmem: VmemConfig,
-    // state of the random draws, so a run is reproducible from its seed
-    draws: Cell<u64>,
+    // DRAM and the traffic it has served
+    dram: RefCell<Box<dyn DramModel>>,
 }
 
 // one transfer's operands
@@ -58,27 +44,24 @@ struct Transfer {
 
 impl DmaUnit {
     pub fn new(cfg: DmaConfig, vmem: VmemConfig) -> Self {
-        assert!(cfg.dram.latency > 0, "a transfer takes at least a cycle");
-        Self { cfg, vmem, draws: Cell::new(cfg.dram.seed) }
+        Self { cfg, vmem, dram: RefCell::new(cfg.dram.model()) }
     }
 
     fn transfer(&self, regs: &dyn ScalarRegs, t: Transfer) -> Result<Plan, PlanError> {
         let bytes = regs.xreg(t.size);
-        let beats = self.beats(bytes)?;
+        self.beats(bytes)?;
         let vmem = self.vmem_range(regs.xreg(t.vmem), bytes)?;
         let dram = self.dram_range(regs.dma_base(), regs.xreg(t.dram), bytes)?;
-        let cycles = self.cycles(beats);
-        // in use from the cycle after issue through the cycle it retires
-        let length = Window { at: 1, rows: 1, stride: 0, hold: cycles - 1 };
         let (from, to) = if t.to_vmem { (dram, vmem) } else { (vmem, dram) };
         let accesses = vec![
             Access::read(xreg(t.vmem), Window::once(0)),
             Access::read(xreg(t.dram), Window::once(0)),
             Access::read(xreg(t.size), Window::once(0)),
-            Access::read(from, length),
-            Access::write(to, length),
+            Access::read(from, Window::once(1)),
+            Access::write(to, Window::once(1)),
         ];
-        Ok(Plan::from(accesses).hold(Resource::DmaChannel(t.ch.idx()), 1, cycles))
+        // a cycle long until it issues and DRAM times it (see settle)
+        Ok(Plan::from(accesses).hold(Resource::DmaChannel(t.ch.idx()), 1, 1))
     }
 
     fn beats(&self, bytes: u32) -> Result<u32, PlanError> {
@@ -113,21 +96,16 @@ impl DmaUnit {
         Ok(Loc::Mem { mem: Memory::Dram, start, len: u64::from(bytes) })
     }
 
-    // a transfer's length, from the cycle after issue through the cycle it retires
-    fn cycles(&self, beats: u32) -> u32 {
-        let d = &self.cfg.dram;
-        let jitter = (self.draw() % (u64::from(d.jitter) + 1)) as u32;
-        d.latency + (beats - 1) * d.cycles_per_beat + jitter
-    }
+}
 
-    // splitmix64
-    fn draw(&self) -> u64 {
-        let state = self.draws.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.draws.set(state);
-        let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+// adjust a transfer's plan to be "cycles" cycles after issue cycle
+fn lasting(mut plan: Plan, cycles: u64) -> Plan {
+    let cycles = u32::try_from(cycles).expect("a transfer shorter than 2^32 cycles");
+    for data in &mut plan.accesses[3..] {
+        data.win.hold = cycles - 1;
     }
+    plan.holds[0].len = cycles; // DMA channel hold
+    plan
 }
 
 impl ExecutionUnit for DmaUnit {
@@ -150,6 +128,24 @@ impl ExecutionUnit for DmaUnit {
             _ => unimplemented!("no DMA timing for {insn}"),
         };
         Ok(vec![plan])
+    }
+
+    // a transfer's length depends on the DRAM traffic before it, known once it issues
+    fn settle(&self, insn: &Instruction, plan: Plan, at: u64) -> Plan {
+        let load = match insn {
+            Instruction::DmaLoad { .. } => true,
+            Instruction::DmaStore { .. } => false,
+            _ => return plan,
+        };
+        let bytes = (plan.accesses.iter())
+            .find_map(|a| match a.loc {
+                Loc::Mem { mem: Memory::Dram, len, .. } => Some(len),
+                _ => None,
+            })
+            .expect("a transfer touches DRAM");
+        let beats = (bytes / u64::from(self.cfg.beat_bytes)) as u32;
+        let retire = self.dram.borrow_mut().transfer(at, beats, load);
+        lasting(plan, retire - at)
     }
 }
 

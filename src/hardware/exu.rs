@@ -240,4 +240,11 @@ impl fmt::Display for PlanError {
 
 pub trait ExecutionUnit {
     fn plan(&self, insn: &Instruction, regs: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError>;
+
+
+    // resolve a speculative plan for a unit whose timing depends on when the instruction issues
+    // (DMA, depends on DRAM)
+    fn settle(&self, _insn: &Instruction, plan: Plan, _at: u64) -> Plan {
+        plan
+    }
 }

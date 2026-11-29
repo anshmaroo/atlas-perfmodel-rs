@@ -3,7 +3,8 @@ use npu_model_rs::hardware::core::{
     Core, CoreConfig, FunctionalModel, Interlocks, Run, ScheduleError,
 };
 use npu_model_rs::hardware::exu::{Loc, Resource, ScalarRegs};
-use npu_model_rs::hardware::dma::{DmaConfig, DramTiming};
+use npu_model_rs::hardware::dma::DmaConfig;
+use npu_model_rs::hardware::dram::{Dram, DramTiming};
 use npu_model_rs::hardware::fetch::FetchConfig;
 use npu_model_rs::isa::arch_state::Fault;
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard};
@@ -343,7 +344,7 @@ fn dma_load(vmem: i64, dram: i64, size: i64, c: i64) -> I {
 // DRAM timing without the random part: a 1 KiB transfer takes 46 + 31 * 23 = 759 cycles
 fn steady_dram(interlocks: Interlocks) -> Core<Fixed> {
     let dram = DramTiming { jitter: 0, ..DramTiming::default() };
-    let dma = DmaConfig { dram, ..DmaConfig::default() };
+    let dma = DmaConfig { dram: Dram::Random(dram), ..DmaConfig::default() };
     Core::new(CoreConfig { interlocks, dma, ..CoreConfig::default(32) }, dma_regs())
 }
 
@@ -374,7 +375,7 @@ fn random_dram_timing_is_reproducible() {
     let program = [dma_load(1, 2, 3, 0), I::DmaWait { ch: ch(0) }];
     let wait_at = |seed| {
         let dram = DramTiming { seed, ..DramTiming::default() };
-        let dma = DmaConfig { dram, ..DmaConfig::default() };
+        let dma = DmaConfig { dram: Dram::Random(dram), ..DmaConfig::default() };
         let cfg = CoreConfig { dma, ..CoreConfig::default(32) };
         let mut core = Core::new(cfg, dma_regs());
         let first = core.run(&program).unwrap().issued[1].at;

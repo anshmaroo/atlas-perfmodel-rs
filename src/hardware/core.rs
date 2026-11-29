@@ -38,7 +38,7 @@ impl Interlocks {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CoreConfig {
     pub mrf_banks: u8,
     pub vmem: VmemConfig,
@@ -272,7 +272,8 @@ impl<F: FunctionalModel> Core<F> {
         let target = (self.state.execute(&insn, pc))
             .map_err(|fault| ScheduleError::Fault { id, insn, fault })?;
         assert!(target.is_none() || transfers_control(&insn), "{insn} can't redirect control");
-        self.sb.commit(&plans[i], at, id);
+        let plan = self.unit(insn.spec().exu).settle(&insn, plans[i].clone(), at);
+        self.sb.commit(&plan, at, id);
         self.sb.retire(at);
         self.fetch.issued(at, target);
 
@@ -280,7 +281,7 @@ impl<F: FunctionalModel> Core<F> {
         self.next_issue = at + 1 + delay;
         self.next_id += 1;
         self.halted = halts;
-        let done = at + u64::from(plans[i].end()).max(delay);
+        let done = at + u64::from(plan.end()).max(delay);
         Ok(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target })
     }
 

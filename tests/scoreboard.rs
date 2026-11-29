@@ -2,7 +2,8 @@
 use std::collections::BTreeSet;
 
 use npu_model_rs::hardware::alu::{AluConfig, ScalarUnit};
-use npu_model_rs::hardware::dma::{DmaConfig, DmaUnit, DramTiming};
+use npu_model_rs::hardware::dma::{DmaConfig, DmaUnit};
+use npu_model_rs::hardware::dram::{Dram, DramTiming};
 use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Memory, Plan, Resource, ScalarRegs};
 use npu_model_rs::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
@@ -58,7 +59,7 @@ fn plans(insn: I) -> Vec<Plan> {
 fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
     let mxu = |which| MatrixUnit::new(which, MxuConfig::default(which, ROWS));
     let lsu = LoadStoreUnit::new(LsuConfig::default(ROWS), VmemConfig::default());
-    let dma = DmaUnit::new(DmaConfig { dram: DRAM, ..DmaConfig::default() }, VmemConfig::default());
+    let dma = dma();
     let unit: &dyn ExecutionUnit = match insn.spec().exu {
         Exu::Scalar => &ScalarUnit::new(AluConfig::default()),
         Exu::MatrixSystolic => &mxu(Mxu::Mxu0),
@@ -71,12 +72,18 @@ fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
     unit.plan(&insn, regs).unwrap()
 }
 
-// a scoreboard with `a` issued at cycle 0 as instruction 0
+fn dma() -> DmaUnit {
+    let cfg = DmaConfig { dram: Dram::Random(DRAM), ..DmaConfig::default() };
+    DmaUnit::new(cfg, VmemConfig::default())
+}
+
+// a scoreboard with `a` issued at cycle 0 as instruction 0, settled as the core settles it (only
+// DMA transfers change)
 fn after(a: I) -> Scoreboard {
     let mut sb = Scoreboard::new(BANKS, VmemConfig::default());
     let pa = plans(a);
     let i = sb.first_fit(&pa, 0).unwrap();
-    sb.commit(&pa[i], 0, 0);
+    sb.commit(&dma().settle(&a, pa[i].clone(), 0), 0, 0);
     sb
 }
 
