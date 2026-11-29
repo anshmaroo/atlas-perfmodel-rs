@@ -4,6 +4,8 @@
 //   cargo run                                built-in example program
 //   cargo run -- program.bin                 raw little-endian instruction words
 //   cargo run -- [program.bin] --interlocked stall on hazards instead of reporting them
+//   cargo run -- [program.bin] -o trace.log  also write a pipeline trace (Kanata, for Konata)
+//   cargo run -- [program.bin] --max-cycles N  stop before issuing at or past cycle N
 
 use std::process::ExitCode;
 
@@ -17,14 +19,40 @@ use tch::Kind;
 type Atlas = ArchState<32, 0x2_0000, 0x18_0000, 0x10_0000_0000>;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (flags, paths): (Vec<&String>, Vec<&String>) =
-        args.iter().partition(|a| a.starts_with("--"));
-    if flags.iter().any(|f| *f != "--interlocked") || paths.len() > 1 {
-        eprintln!("usage: npu-model-rs [program.bin] [--interlocked]");
+    let usage = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
+                 [--max-cycles N]";
+    let (mut interlocks, mut trace_path, mut paths) =
+        (Interlocks::NONE, None, Vec::new());
+    let mut max_cycles = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--interlocked" => interlocks = Interlocks::ALL,
+            "--max-cycles" => match args.next().and_then(|n| n.parse().ok()) {
+                Some(n) => max_cycles = Some(n),
+                None => {
+                    eprintln!("{usage}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "-o" | "--output" => match args.next() {
+                Some(path) => trace_path = Some(path),
+                None => {
+                    eprintln!("{usage}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            flag if flag.starts_with('-') => {
+                eprintln!("{usage}");
+                return ExitCode::FAILURE;
+            }
+            _ => paths.push(arg),
+        }
+    }
+    if paths.len() > 1 {
+        eprintln!("{usage}");
         return ExitCode::FAILURE;
     }
-    let interlocks = if flags.is_empty() { Interlocks::NONE } else { Interlocks::ALL };
     let program = match paths.first() {
         Some(path) => match load(path) {
             Ok(program) => program,
@@ -48,7 +76,8 @@ fn main() -> ExitCode {
     let rule = "-".repeat(60);
     println!("\n{rule}\nRunning simulation...\n{rule}");
 
-    let cfg = CoreConfig { interlocks, ..CoreConfig::default(32) };
+    let trace = trace_path.is_some();
+    let cfg = CoreConfig { interlocks, trace, max_cycles, ..CoreConfig::default(32) };
     let mut core = Core::new(cfg, Atlas::new());
     let run = match core.run(&program) {
         Ok(run) => run,
@@ -58,6 +87,15 @@ fn main() -> ExitCode {
         }
     };
     report(&run, core.state());
+    if let Some(path) = trace_path {
+        let log = npu_model_rs::hardware::trace::kanata(core.trace());
+        if let Err(err) = std::fs::write(&path, log) {
+            eprintln!("{path}: {err}");
+            return ExitCode::FAILURE;
+        }
+        println!("\nTrace written to: {path}");
+        println!("Open with Konata (https://github.com/shioyadan/Konata)");
+    }
     ExitCode::SUCCESS
 }
 

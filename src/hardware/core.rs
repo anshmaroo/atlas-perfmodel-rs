@@ -13,6 +13,7 @@ use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
 use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
 use crate::hardware::scoreboard::{Hazard, InsnId, Scoreboard};
+use crate::hardware::trace::{self, Traced};
 use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::{VectorUnit, VpuConfig};
 use crate::hardware::xlu::{CrossLaneUnit, XluConfig};
@@ -43,6 +44,10 @@ pub struct CoreConfig {
     pub mrf_banks: u8,
     pub vmem: VmemConfig,
     pub interlocks: Interlocks,
+    // record each instruction's stages for the pipeline trace (off by default: it costs runtime)
+    pub trace: bool,
+    // stop before issuing anything at or past this cycle, as the reference model's --max-cycles
+    pub max_cycles: Option<u64>,
     pub fetch: FetchConfig,
     pub alu: AluConfig,
     pub mxu0: MxuConfig,
@@ -60,6 +65,8 @@ impl CoreConfig {
             mrf_banks: 32,
             vmem: VmemConfig::default(),
             interlocks: Interlocks::NONE,
+            trace: false,
+            max_cycles: None,
             fetch: FetchConfig::default(),
             alu: AluConfig::default(),
             mxu0: MxuConfig::default(Mxu::Mxu0, rows),
@@ -179,6 +186,8 @@ pub struct Core<F> {
     next_issue: u64,
     next_id: InsnId,
     halted: bool,
+    // every issued instruction's stages, for the pipeline trace
+    trace: Vec<Traced>,
 }
 
 impl<F: FunctionalModel> Core<F> {
@@ -198,7 +207,13 @@ impl<F: FunctionalModel> Core<F> {
             next_issue: 0,
             next_id: 0,
             halted: false,
+            trace: Vec::new(),
         }
+    }
+
+    // the stages of every instruction issued since `load`; empty unless `CoreConfig::trace`
+    pub fn trace(&self) -> &[Traced] {
+        &self.trace
     }
 
     pub fn state(&self) -> &F {
@@ -210,6 +225,7 @@ impl<F: FunctionalModel> Core<F> {
         self.load(program)?;
         let issued: Vec<_> = std::iter::from_fn(|| self.step()).collect::<Result<_, _>>()?;
         let cycles = issued.iter().map(|i| i.done + 1).max().unwrap_or(0);
+        let cycles = self.cfg.max_cycles.map_or(cycles, |max| cycles.min(max));
         Ok(Run { issued, cycles })
     }
 
@@ -226,19 +242,24 @@ impl<F: FunctionalModel> Core<F> {
         // restart the DMA's random DRAM timing so a run is reproducible
         self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem);
         (self.next_issue, self.next_id, self.halted) = (0, 0, false);
+        self.trace.clear();
         Ok(())
     }
 
-    // fetches and issues the next instruction; None once the program has ended or halted
+    // fetches and issues the next instruction; None once the program has ended, halted, or
+    // reached `max_cycles`
     pub fn step(&mut self) -> Option<Result<Issued, ScheduleError>> {
         if self.halted {
             return None;
         }
         let fetched = self.fetch.next()?;
-        Some(self.issue(fetched))
+        self.issue(fetched).transpose()
     }
 
-    fn issue(&mut self, Fetched { pc, insn, ready }: Fetched) -> Result<Issued, ScheduleError> {
+    fn issue(
+        &mut self,
+        Fetched { pc, insn, ready }: Fetched,
+    ) -> Result<Option<Issued>, ScheduleError> {
         let id = self.next_id;
         if self.fetch.in_delay_slot() && transfers_control(&insn) {
             return Err(ScheduleError::DelaySlot { id, insn });
@@ -263,6 +284,10 @@ impl<F: FunctionalModel> Core<F> {
         };
         let interlocks = self.cfg.interlocks;
         let (at, i) = self.sb.earliest(&plans, wanted.max(fence), |h| interlocks.stalls(h));
+        if self.cfg.max_cycles.is_some_and(|max| at >= max) {
+            self.halted = true;
+            return Ok(None);
+        }
         let hazards = self.sb.conflicts(&plans[i], at);
         if !hazards.is_empty() {
             return Err(ScheduleError::Hazards { id, insn, at, hazards });
@@ -273,6 +298,11 @@ impl<F: FunctionalModel> Core<F> {
             .map_err(|fault| ScheduleError::Fault { id, insn, fault })?;
         assert!(target.is_none() || transfers_control(&insn), "{insn} can't redirect control");
         let plan = self.unit(insn.spec().exu).settle(&insn, plans[i].clone(), at);
+        if self.cfg.trace {
+            let fetched = ready.saturating_sub(u64::from(self.cfg.fetch.latency));
+            let stages = trace::stages(&insn, &plan, fetched, ready, at);
+            self.trace.push(Traced { id, pc, insn, stages });
+        }
         self.sb.commit(&plan, at, id);
         self.sb.retire(at);
         self.fetch.issued(at, target);
@@ -282,7 +312,7 @@ impl<F: FunctionalModel> Core<F> {
         self.next_id += 1;
         self.halted = halts;
         let done = at + u64::from(plan.end()).max(delay);
-        Ok(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target })
+        Ok(Some(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target }))
     }
 
     fn unit(&self, exu: Exu) -> &dyn ExecutionUnit {

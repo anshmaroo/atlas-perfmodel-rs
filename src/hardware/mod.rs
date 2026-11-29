@@ -7,6 +7,7 @@ pub mod fetch;
 pub mod lsu;
 pub mod mxu;
 pub mod scoreboard;
+pub mod trace;
 pub mod vmem;
 pub mod vpu;
 pub mod xlu;
