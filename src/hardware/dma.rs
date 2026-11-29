@@ -43,8 +43,8 @@ struct Transfer {
 }
 
 impl DmaUnit {
-    pub fn new(cfg: DmaConfig, vmem: VmemConfig) -> Self {
-        Self { cfg, vmem, dram: RefCell::new(cfg.dram.model()) }
+    pub fn new(cfg: DmaConfig, vmem: VmemConfig, clock_ghz: f64) -> Self {
+        Self { cfg, vmem, dram: RefCell::new(cfg.dram.model(clock_ghz)) }
     }
 
     fn transfer(&self, regs: &dyn ScalarRegs, t: Transfer) -> Result<Plan, PlanError> {

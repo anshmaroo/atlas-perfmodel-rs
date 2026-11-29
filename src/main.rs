@@ -1,57 +1,51 @@
 // Runs a program through the timing model and the functional model, and reports it the way the
-// Python reference model does.
+// Python reference model does. It's built for one hardware configuration (src/configs): atlas,
+// or the one NPU_CONFIG names at build time.
 //
 //   cargo run                                built-in example program
 //   cargo run -- program.bin                 raw little-endian instruction words
 //   cargo run -- [program.bin] --interlocked stall on hazards instead of reporting them
 //   cargo run -- [program.bin] -o trace.log  also write a pipeline trace (Kanata, for Konata)
 //   cargo run -- [program.bin] --max-cycles N  stop before issuing at or past cycle N
+//   NPU_CONFIG=name cargo run -- ...         build for another configuration
 
 use std::process::ExitCode;
 
-use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks, Run};
-use npu_model_rs::isa::arch_state::ArchState;
+use npu_model_rs::configs::{HardwareConfig, Selected};
+use npu_model_rs::hardware::core::{Core, Interlocks, Run};
 use npu_model_rs::isa::{Exu, Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
 use tch::Kind;
 
-// Atlas: 32-byte tensor rows, 128 KiB IMEM, 1.5 MiB VMEM, and a 64 GiB DRAM window (as in the RTL
-// simulation; DRAM is stored only where written)
-type Atlas = ArchState<32, 0x2_0000, 0x18_0000, 0x10_0000_0000>;
+type State = <Selected as HardwareConfig>::State;
+
+const USAGE: &str = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
+                     [--max-cycles N]";
 
 fn main() -> ExitCode {
-    let usage = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
-                 [--max-cycles N]";
-    let (mut interlocks, mut trace_path, mut paths) =
-        (Interlocks::NONE, None, Vec::new());
-    let mut max_cycles = None;
+    let usage = || {
+        eprintln!("{USAGE}");
+        ExitCode::FAILURE
+    };
+    let (mut interlocks, mut trace_path, mut max_cycles, mut paths) =
+        (Interlocks::NONE, None, None, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--interlocked" => interlocks = Interlocks::ALL,
             "--max-cycles" => match args.next().and_then(|n| n.parse().ok()) {
                 Some(n) => max_cycles = Some(n),
-                None => {
-                    eprintln!("{usage}");
-                    return ExitCode::FAILURE;
-                }
+                None => return usage(),
             },
             "-o" | "--output" => match args.next() {
                 Some(path) => trace_path = Some(path),
-                None => {
-                    eprintln!("{usage}");
-                    return ExitCode::FAILURE;
-                }
+                None => return usage(),
             },
-            flag if flag.starts_with('-') => {
-                eprintln!("{usage}");
-                return ExitCode::FAILURE;
-            }
+            flag if flag.starts_with('-') => return usage(),
             _ => paths.push(arg),
         }
     }
     if paths.len() > 1 {
-        eprintln!("{usage}");
-        return ExitCode::FAILURE;
+        return usage();
     }
     let program = match paths.first() {
         Some(path) => match load(path) {
@@ -76,9 +70,9 @@ fn main() -> ExitCode {
     let rule = "-".repeat(60);
     println!("\n{rule}\nRunning simulation...\n{rule}");
 
-    let trace = trace_path.is_some();
-    let cfg = CoreConfig { interlocks, trace, max_cycles, ..CoreConfig::default(32) };
-    let mut core = Core::new(cfg, Atlas::new());
+    let mut cfg = Selected::core();
+    (cfg.interlocks, cfg.trace, cfg.max_cycles) = (interlocks, trace_path.is_some(), max_cycles);
+    let mut core = Core::new(cfg, Selected::state());
     let run = match core.run(&program) {
         Ok(run) => run,
         Err(err) => {
@@ -111,10 +105,7 @@ const UNITS: [(Exu, &str, &str); 7] = [
     (Exu::Lsu, "LoadStoreUnit", "LSU"),
 ];
 
-// The reference model's summary. It counts what the issue stage launched (not ecall or ebreak,
-// which halt instead); dma.wait retires in the issue stage without reaching a unit, and a unit is
-// busy while it has work in flight, except that a delay keeps the scalar unit idle.
-fn report(run: &Run, state: &Atlas) {
+fn report(run: &Run, state: &State) {
     let launched: Vec<_> =
         (run.issued.iter()).filter(|i| !matches!(i.insn, I::Ecall {} | I::Ebreak {})).collect();
     let cycles = run.cycles;

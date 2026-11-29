@@ -74,7 +74,7 @@ fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
 
 fn dma() -> DmaUnit {
     let cfg = DmaConfig { dram: Dram::Random(DRAM), ..DmaConfig::default() };
-    DmaUnit::new(cfg, VmemConfig::default())
+    DmaUnit::new(cfg, VmemConfig::default(), 0.5)
 }
 
 // a scoreboard with `a` issued at cycle 0 as instruction 0, settled as the core settles it (only

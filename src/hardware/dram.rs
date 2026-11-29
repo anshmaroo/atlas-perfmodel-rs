@@ -21,10 +21,11 @@ impl Default for Dram {
 }
 
 impl Dram {
-    pub fn model(&self) -> Box<dyn DramModel> {
+    // the model for a core clocked at "clock_ghz"
+    pub fn model(&self, clock_ghz: f64) -> Box<dyn DramModel> {
         match *self {
             Self::Random(timing) => Box::new(RandomDram { timing, draws: timing.seed }),
-            Self::Mess(cfg) => Box::new(MessDram::new(cfg)),
+            Self::Mess(cfg) => Box::new(MessDram::new(cfg, clock_ghz)),
         }
     }
 }
@@ -108,7 +109,6 @@ const CURVES: [(u32, [(f64, f64); 9]); 3] = [
         (658.2359532575637, 3150.0), (673.5045540329859, 6172.0), (681.6109422492401, 10594.0),
     ]),
 ];
-const CORE_GHZ: f64 = 0.5;
 const BEAT_BYTES: f64 = 32.0;
 
 // one curve in model units: (beats per cycle, cycles), by rising bandwidth
@@ -167,12 +167,13 @@ pub struct MessDram {
 }
 
 impl MessDram {
-    pub fn new(cfg: MessConfig) -> Self {
-        let scale = 1e6 / BEAT_BYTES / (CORE_GHZ * 1e9);
+    // curves are in MB/s and ns; a core clocked at "clock_ghz" sees them in beats and cycles
+    pub fn new(cfg: MessConfig, clock_ghz: f64) -> Self {
+        let scale = 1e6 / BEAT_BYTES / (clock_ghz * 1e9);
         let curves: Vec<Curve> = (CURVES.iter())
             .map(|&(reads, points)| {
                 let mut points: Vec<_> =
-                    points.iter().map(|&(bw, ns)| (bw * scale, ns * CORE_GHZ)).collect();
+                    points.iter().map(|&(bw, ns)| (bw * scale, ns * clock_ghz)).collect();
                 points.sort_by(|a, b| a.0.total_cmp(&b.0));
                 Curve { reads, points }
             })

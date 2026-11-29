@@ -44,10 +44,12 @@ pub struct CoreConfig {
     pub mrf_banks: u8,
     pub vmem: VmemConfig,
     pub interlocks: Interlocks,
-    // record each instruction's stages for the pipeline trace (off by default: it costs runtime)
+    // record each instruction's stages for event tracing
     pub trace: bool,
     // stop before issuing anything at or past this cycle, as the reference model's --max-cycles
     pub max_cycles: Option<u64>,
+    // the core clock in GHz for DRAM timing
+    pub clock_ghz: f64,
     pub fetch: FetchConfig,
     pub alu: AluConfig,
     pub mxu0: MxuConfig,
@@ -67,6 +69,7 @@ impl CoreConfig {
             interlocks: Interlocks::NONE,
             trace: false,
             max_cycles: None,
+            clock_ghz: 0.5,
             fetch: FetchConfig::default(),
             alu: AluConfig::default(),
             mxu0: MxuConfig::default(Mxu::Mxu0, rows),
@@ -201,7 +204,7 @@ impl<F: FunctionalModel> Core<F> {
             vpu: VectorUnit::new(cfg.vpu),
             xlu: CrossLaneUnit::new(cfg.xlu),
             lsu: LoadStoreUnit::new(cfg.lsu, cfg.vmem),
-            dma: DmaUnit::new(cfg.dma, cfg.vmem),
+            dma: DmaUnit::new(cfg.dma, cfg.vmem, cfg.clock_ghz),
             sb: Scoreboard::new(cfg.mrf_banks, cfg.vmem),
             state,
             next_issue: 0,
@@ -240,7 +243,7 @@ impl<F: FunctionalModel> Core<F> {
         self.fetch.load(program);
         self.sb = Scoreboard::new(self.cfg.mrf_banks, self.cfg.vmem);
         // restart the DMA's random DRAM timing so a run is reproducible
-        self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem);
+        self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem, self.cfg.clock_ghz);
         (self.next_issue, self.next_id, self.halted) = (0, 0, false);
         self.trace.clear();
         Ok(())

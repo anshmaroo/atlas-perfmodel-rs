@@ -2,7 +2,7 @@
 use npu_model_rs::hardware::dram::{Dram, LatencyMode, MessConfig};
 
 fn mess(mode: LatencyMode) -> Box<dyn npu_model_rs::hardware::dram::DramModel> {
-    Dram::Mess(MessConfig { mode, ..MessConfig::default() }).model()
+    Dram::Mess(MessConfig { mode, ..MessConfig::default() }).model(0.5)
 }
 
 #[test]

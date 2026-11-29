@@ -268,8 +268,10 @@ pub struct ArchState<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const V
     halted: Option<HaltCause>,
     imem: Box<[u8; IMEM_SIZE]>,
     vmem: Box<[u8; VMEM_SIZE]>,
-    // a window of DRAM_SIZE bytes from DRAM_BASE, stored only where written
-    dram: PagedMemory
+    // a window of DRAM_SIZE bytes from dram_base, stored only where written
+    dram: PagedMemory,
+    // physical address of DRAM's first byte
+    dram_base: u64,
 }
 
 impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize, const DRAM_SIZE: usize> Default
@@ -283,6 +285,12 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
 impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize, const DRAM_SIZE: usize>
     ArchState<MACHINE_WIDTH, IMEM_SIZE, VMEM_SIZE, DRAM_SIZE>
 {
+    // the same state with DRAM starting at physical address "base"
+    pub fn with_dram_base(mut self, base: u64) -> Self {
+        self.dram_base = base;
+        self
+    }
+
     // everything zeroed
     pub fn new() -> Self {
         let width = MACHINE_WIDTH as i64;
@@ -299,6 +307,7 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
             imem: zeroed(),
             vmem: zeroed(),
             dram: PagedMemory::default(),
+            dram_base: DRAM_BASE,
         }
     }
 
@@ -410,11 +419,11 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
 
     // `len` bytes at absolute physical address `address`, inside the DRAM window
     pub fn read_dram(&self, address: u64, len: usize) -> Result<Vec<u8>, Fault> {
-        Ok(self.dram.read(dram_offset::<DRAM_SIZE>(address, len)?, len))
+        Ok(self.dram.read(dram_offset::<DRAM_SIZE>(self.dram_base, address, len)?, len))
     }
 
     pub fn write_dram(&mut self, address: u64, data: &[u8]) -> Result<(), Fault> {
-        self.dram.write(dram_offset::<DRAM_SIZE>(address, data.len())?, data);
+        self.dram.write(dram_offset::<DRAM_SIZE>(self.dram_base, address, data.len())?, data);
         Ok(())
     }
 }
@@ -426,13 +435,11 @@ fn vmem_range<const SIZE: usize>(start: usize, len: usize) -> Result<Range<usize
     }
 }
 
-// where `len` bytes at physical address `address` start in a SIZE-byte DRAM window at DRAM_BASE
-fn dram_offset<const SIZE: usize>(address: u64, len: usize) -> Result<u64, Fault> {
+// where "len" bytes at physical address "address" start in a SIZE-byte DRAM window at "base"
+fn dram_offset<const SIZE: usize>(base: u64, address: u64, len: usize) -> Result<u64, Fault> {
     let end = address.checked_add(len as u64);
     match end {
-        Some(end) if address >= DRAM_BASE && end <= DRAM_BASE + SIZE as u64 => {
-            Ok(address - DRAM_BASE)
-        }
+        Some(end) if address >= base && end <= base + SIZE as u64 => Ok(address - base),
         _ => Err(Fault::Dram { address, len: len as u64 }),
     }
 }
