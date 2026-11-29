@@ -262,6 +262,8 @@ pub struct ArchState<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const V
     weight_buffers: [[TensorRegister<MACHINE_WIDTH, MACHINE_WIDTH>; 2]; 2],
     // per MXU, per buffer: one MACHINE_WIDTH x MACHINE_WIDTH BF16 accumulation tile
     accumulators: [[Tensor; 2]; 2],
+    // word address of the next instruction
+    pc: u32,
     // the high word of DMA's DRAM addresses
     dma_base: u32,
     csrs: [u32; CSR_ADDRESSES.len()],
@@ -285,6 +287,9 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
 impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize, const DRAM_SIZE: usize>
     ArchState<MACHINE_WIDTH, IMEM_SIZE, VMEM_SIZE, DRAM_SIZE>
 {
+    // a tensor register's rows, and bytes a row
+    pub const WIDTH: usize = MACHINE_WIDTH;
+
     // the same state with DRAM starting at physical address "base"
     pub fn with_dram_base(mut self, base: u64) -> Self {
         self.dram_base = base;
@@ -301,6 +306,7 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
             tensor_regfile: TensorRegfile::new(),
             weight_buffers: Default::default(),
             accumulators: std::array::from_fn(|_| std::array::from_fn(|_| accumulator())),
+            pc: 0,
             dma_base: 0,
             csrs: [0; CSR_ADDRESSES.len()],
             halted: None,
@@ -331,6 +337,14 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
     // scale registers are 8 bits
     pub fn write_erf(&mut self, rd: u8, value: u32) {
         self.scaling_regfile.write(usize::from(rd), value & 0xFF);
+    }
+
+    pub fn read_pc(&self) -> u32 {
+        self.pc
+    }
+
+    pub fn write_pc(&mut self, pc: u32) {
+        self.pc = pc;
     }
 
     pub fn read_dma_base(&self) -> u32 {

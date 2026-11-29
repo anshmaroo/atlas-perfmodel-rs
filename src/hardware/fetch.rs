@@ -55,6 +55,16 @@ impl InstructionFetch {
         self.imem = program.to_vec();
     }
 
+    // fetch from word "pc" next (it wraps within IMEM)
+    pub fn jump(&mut self, pc: u32) {
+        self.pc = pc % self.cfg.imem_words;
+    }
+
+    // word address of the next instruction
+    pub fn pc(&self) -> u32 {
+        self.pc
+    }
+
     // the next instruction
     pub fn next(&self) -> Option<Fetched> {
         let insn = *self.imem.get(self.pc as usize)?;
@@ -65,11 +75,7 @@ impl InstructionFetch {
     pub fn in_delay_slot(&self) -> bool {
         self.redirect.is_some()
     }
-
-    // The fetched instruction issued at "at", sending control to word "target" if it's a taken
-    // branch or jump. Fetch reads the old PC as the branch issues, so the next instruction (its
-    // delay slot) is already on its way and the target follows it. The target's fetch starts the
-    // cycle after the branch, so with a 1-cycle fetch a taken branch costs nothing beyond its slot.
+  
     pub fn issued(&mut self, at: u64, target: Option<u32>) {
         let (pc, ready) = match self.redirect.take() {
             Some(r) => (r.target, (r.at + 1 + u64::from(self.cfg.latency)).max(at + 1)),

@@ -1,12 +1,12 @@
 // Core tests: straight-line programs, statically scheduled and with interlocks.
 use npu_model_rs::hardware::core::{
-    Core, CoreConfig, FunctionalModel, Interlocks, Run, ScheduleError,
+    Core, CoreConfig, Interlocks, Run, ScheduleError, Stop,
 };
-use npu_model_rs::hardware::exu::{Loc, Resource, ScalarRegs};
+use npu_model_rs::hardware::exu::{FunctionalModel, Loc, Resource};
 use npu_model_rs::hardware::dma::DmaConfig;
 use npu_model_rs::hardware::dram::{Dram, DramTiming};
 use npu_model_rs::hardware::fetch::FetchConfig;
-use npu_model_rs::isa::arch_state::Fault;
+use npu_model_rs::isa::arch_state::{Fault, HaltCause};
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard};
 use npu_model_rs::isa::{BImm, Imm12, Instruction as I, JImm, Mxu, XReg, acc, ch, e, m, mp, w, x};
 
@@ -15,6 +15,7 @@ use npu_model_rs::isa::{BImm, Imm12, Instruction as I, JImm, Mxu, XReg, acc, ch,
 #[derive(Clone, Default)]
 struct Fixed {
     x: [u32; 32],
+    pc: u32,
     jumps: Vec<(u32, u32)>,
     executed: Vec<I>,
 }
@@ -29,7 +30,7 @@ impl Fixed {
     }
 }
 
-impl ScalarRegs for Fixed {
+impl FunctionalModel for Fixed {
     fn xreg(&self, r: XReg) -> u32 {
         self.x[usize::from(r.idx())]
     }
@@ -37,13 +38,19 @@ impl ScalarRegs for Fixed {
     fn dma_base(&self) -> u32 {
         0
     }
-}
 
-impl FunctionalModel for Fixed {
+    fn pc(&self) -> u32 {
+        self.pc
+    }
+
     fn execute(&mut self, insn: &I, pc: u32) -> Result<Option<u32>, Fault> {
         self.executed.push(*insn);
         let taken = self.jumps.iter().position(|&(from, _)| from == pc);
         Ok(taken.map(|taken| self.jumps.remove(taken).1))
+    }
+
+    fn set_pc(&mut self, pc: u32) {
+        self.pc = pc;
     }
 }
 
@@ -95,7 +102,7 @@ fn mxu0_tile(pad: Option<u64>) -> Vec<I> {
 
 #[test]
 fn static_tile_runs_when_padded() {
-    let run = core(Interlocks::NONE).run(&mxu0_tile(Some(62))).unwrap();
+    let run = core(Interlocks::NONE).run(&mxu0_tile(Some(62))).into_result().unwrap();
     // word 0 is fetched at cycle 0 and issues at 1. The matmul chains a cycle behind the weight
     // push; its accumulator rows land from 66, so the delay holds the pop until 67
     assert_eq!(issue_cycles(&run), [1, 2, 3, 4, 67]);
@@ -105,7 +112,7 @@ fn static_tile_runs_when_padded() {
 
 #[test]
 fn static_tile_one_cycle_short_is_an_error() {
-    let err = core(Interlocks::NONE).run(&mxu0_tile(Some(61))).unwrap_err();
+    let err = core(Interlocks::NONE).run(&mxu0_tile(Some(61))).into_result().unwrap_err();
     assert_eq!(
         err.to_string(),
         "#4 vmatpop.fp8.acc.mxu0 m4, acc0, e1 at cycle 66: \
@@ -115,7 +122,7 @@ fn static_tile_one_cycle_short_is_an_error() {
 
 #[test]
 fn interlocks_stall_where_static_code_delays() {
-    let stalled = core(Interlocks::ALL).run(&mxu0_tile(None)).unwrap();
+    let stalled = core(Interlocks::ALL).run(&mxu0_tile(None)).into_result().unwrap();
     let pop = stalled.issued[3];
     assert_eq!((pop.wanted, pop.at), (4, 67));
     // turning the stall into a delay gives the hand-padded program back
@@ -134,11 +141,11 @@ fn vpu_chain(pad: Option<u64>) -> Vec<I> {
 fn vpu_chaining() {
     // vexp writes m0 row r at 3 + r, so vrecip can read it at 4 + r. It runs on slot 1, since
     // slot 0's read port is still streaming vexp's source
-    let run = core(Interlocks::NONE).run(&vpu_chain(Some(1))).unwrap();
+    let run = core(Interlocks::NONE).run(&vpu_chain(Some(1))).into_result().unwrap();
     assert_eq!(issue_cycles(&run), [1, 2, 4]);
     assert_eq!(run.issued[2].plan, 1);
     // back to back, vrecip reads the first row of each register before it's written
-    let err = core(Interlocks::NONE).run(&vpu_chain(None)).unwrap_err();
+    let err = core(Interlocks::NONE).run(&vpu_chain(None)).into_result().unwrap_err();
     let ScheduleError::Hazards { id: 1, at: 2, hazards, .. } = err else { panic!("{err}") };
     assert_eq!(hazards.len(), 2);
     assert!(hazards.iter().all(|h| matches!(h, Hazard::Data { dep: Dep::Raw, clear_from: 4, .. })));
@@ -148,20 +155,20 @@ fn vpu_chaining() {
 fn data_interlocks_with_unchecked_hardware() {
     let data_only = Interlocks { data: true, structural: false };
     // the RAW stalls
-    let run = core(data_only).run(&vpu_chain(None)).unwrap();
+    let run = core(data_only).run(&vpu_chain(None)).into_result().unwrap();
     assert_eq!(issue_cycles(&run), [1, 4]);
     // but nothing checks the weight buffer's one write port
     let pushes = [
         I::VmatpushWeightMxu0 { vd: w(0), vs1: m(4) },
         I::VmatpushWeightMxu0 { vd: w(1), vs1: m(6) },
     ];
-    let err = core(data_only).run(&pushes).unwrap_err();
+    let err = core(data_only).run(&pushes).into_result().unwrap_err();
     let ScheduleError::Hazards { id: 1, at: 2, hazards, .. } = err else { panic!("{err}") };
     let write_port = Resource::WeightWrite(Mxu::Mxu0);
     let on_port = |h: &Hazard| matches!(h, Hazard::Structural { res, .. } if *res == write_port);
     assert!(hazards.iter().any(on_port));
     // fully interlocked, the second push waits for it
-    assert_eq!(issue_cycles(&core(Interlocks::ALL).run(&pushes).unwrap()), [1, 33]);
+    assert_eq!(issue_cycles(&core(Interlocks::ALL).run(&pushes).into_result().unwrap()), [1, 33]);
 }
 
 #[test]
@@ -173,7 +180,7 @@ fn scalar_ops_issue_back_to_back() {
         I::Seli { rd: e(1), imm: imm(3) },
         I::VpackBf16Fp8 { vd: m(0), vs2: mp(2), es1: e(1) },
     ];
-    let run = core(Interlocks::NONE).run(&program).unwrap();
+    let run = core(Interlocks::NONE).run(&program).into_result().unwrap();
     assert_eq!(issue_cycles(&run), [1, 2, 3, 4, 5]);
 }
 
@@ -184,7 +191,7 @@ fn delay_holds_issue() {
         delay(4),
         I::Addi { rd: x(2), rs1: x(0), imm: imm(6) },
     ];
-    let run = core(Interlocks::NONE).run(&program).unwrap();
+    let run = core(Interlocks::NONE).run(&program).into_result().unwrap();
     // the delay issues at 2 and holds the next instruction 4 more cycles
     assert_eq!(issue_cycles(&run), [1, 2, 7]);
 }
@@ -198,13 +205,13 @@ fn fetch_latency_is_paid_once() {
     ];
     let with_fetch = |fetch| CoreConfig { fetch, ..CoreConfig::default(32) };
     let slow = with_fetch(FetchConfig { latency: 3, ..FetchConfig::default() });
-    let run = Core::new(slow, Fixed::default()).run(&program).unwrap();
+    let run = Core::new(slow, Fixed::default()).run(&program).into_result().unwrap();
     // the front end fills once, then keeps pace with issue
     assert_eq!(issue_cycles(&run), [3, 4, 5]);
     assert_eq!(run.issued.iter().map(|i| i.pc).collect::<Vec<_>>(), [0, 1, 2]);
 
     let tiny = with_fetch(FetchConfig { imem_words: 2, ..FetchConfig::default() });
-    let err = Core::new(tiny, Fixed::default()).run(&program).unwrap_err();
+    let err = Core::new(tiny, Fixed::default()).run(&program).into_result().unwrap_err();
     assert_eq!(err, ScheduleError::ProgramTooLarge { words: 3, imem_words: 2 });
 }
 
@@ -216,7 +223,7 @@ fn ecall_halts_without_waiting_out_a_delay() {
         I::Ecall {},
         I::Addi { rd: x(2), rs1: x(0), imm: imm(6) },
     ];
-    let run = core(Interlocks::NONE).run(&program).unwrap();
+    let run = core(Interlocks::NONE).run(&program).into_result().unwrap();
     // the ecall reaches issue the cycle after the delay and halts there; nothing after it runs
     assert_eq!(issue_cycles(&run), [1, 2, 3]);
 }
@@ -225,7 +232,7 @@ fn ecall_halts_without_waiting_out_a_delay() {
 fn illegal_operands() {
     // m2 and m34 share bank 2: no stall lets vadd read both in the same cycle
     let vadd = I::VaddBf16 { vd: mp(0), vs1: mp(2), vs2: mp(34) };
-    let err = core(Interlocks::ALL).run(&[vadd]).unwrap_err();
+    let err = core(Interlocks::ALL).run(&[vadd]).into_result().unwrap_err();
     assert!(matches!(err, ScheduleError::IllegalOperands { id: 0, .. }), "{err}");
 }
 
@@ -248,14 +255,14 @@ fn two_tiles() -> Vec<I> {
 #[test]
 fn interlocked_schedule_pads_into_a_valid_static_one() {
     let program = two_tiles();
-    let stalled = core(Interlocks::ALL).run(&program).unwrap();
+    let stalled = core(Interlocks::ALL).run(&program).into_result().unwrap();
     for i in &stalled.issued {
         println!("{:>4} -> {:>4}  done {:>4}  {}", i.wanted, i.at, i.done, i.insn);
     }
     // unpadded, a static machine rejects it
-    assert!(core(Interlocks::NONE).run(&program).is_err());
+    assert!(core(Interlocks::NONE).run(&program).into_result().is_err());
     // padded with the stalls as delays, it runs in exactly the same cycles
-    let fixed = core(Interlocks::NONE).run(&padded(&stalled)).unwrap();
+    let fixed = core(Interlocks::NONE).run(&padded(&stalled)).into_result().unwrap();
     let real = |run: &Run| -> Vec<u64> {
         run.issued.iter().filter(|i| !matches!(i.insn, I::Delay { .. })).map(|i| i.at).collect()
     };
@@ -272,7 +279,7 @@ fn vmem_regs() -> Fixed {
 fn vmem_ranges_conflict_where_they_overlap() {
     let store = I::Vstore { vd: m(0), imm: imm(0), rs1: x(1) };
     let load = |rs1| I::Vload { vd: m(2), imm: imm(0), rs1: x(rs1) };
-    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program);
+    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program).into_result();
     // loading the lines just stored: they're ready a row at a time, but bank 0 is single-ported
     let err = run(&[store, load(1)]).unwrap_err();
     let ScheduleError::Hazards { id: 1, hazards, .. } = err else { panic!("{err}") };
@@ -291,7 +298,7 @@ fn vmem_ranges_conflict_where_they_overlap() {
 fn scalar_load_use() {
     let lw = I::Lw { rd: x(4), imm: imm(0), rs1: x(1) };
     let add = I::Add { rd: x(5), rs1: x(4), rs2: x(4) };
-    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program);
+    let run = |program: &[I]| core_with(Interlocks::NONE, vmem_regs()).run(program).into_result();
     // the load writes x4 back at T+3, and a read in that cycle still sees the old value
     let err = run(&[lw, add]).unwrap_err();
     assert!(matches!(err, ScheduleError::Hazards { id: 1, at: 2, .. }), "{err}");
@@ -301,7 +308,9 @@ fn scalar_load_use() {
 #[test]
 fn addresses_the_lsu_rejects() {
     let state = Fixed::with(&[(1, 8), (2, 0x60000), (3, 0x17_fffc)]);
-    let error = |insn| core_with(Interlocks::NONE, state.clone()).run(&[insn]).unwrap_err();
+    let error = |insn| {
+        core_with(Interlocks::NONE, state.clone()).run(&[insn]).into_result().unwrap_err()
+    };
     let vload = |rs1| I::Vload { vd: m(0), imm: imm(0), rs1: x(rs1) };
     // a base of word 8 is line 1, not a register boundary
     assert_eq!(
@@ -315,7 +324,7 @@ fn addresses_the_lsu_rejects() {
     );
     // scalar addresses are bytes: the last word is fine, the one after isn't
     let lw = |offset| I::Lw { rd: x(4), imm: imm(offset), rs1: x(3) };
-    assert!(core_with(Interlocks::NONE, state.clone()).run(&[lw(0)]).is_ok());
+    assert!(core_with(Interlocks::NONE, state.clone()).run(&[lw(0)]).into_result().is_ok());
     assert_eq!(
         error(lw(4)).to_string(),
         "#0 lw x4, 4, x3: vmem address 0x180000 is past the end of VMEM"
@@ -326,7 +335,7 @@ fn addresses_the_lsu_rejects() {
 fn functional_model_runs_at_issue() {
     let program = mxu0_tile(Some(62));
     let mut core = core(Interlocks::NONE);
-    core.run(&program).unwrap();
+    core.run(&program).into_result().unwrap();
     assert_eq!(core.state().executed, program);
 }
 
@@ -353,20 +362,30 @@ fn dma_wait_holds_issue_until_the_channel_is_free() {
     let wait = I::DmaWait { ch: ch(0) };
     let vload = I::Vload { vd: m(0), imm: imm(0), rs1: x(1) };
     // the transfer holds channel 0 over 2..=760, so the wait issues at 761 even on a static machine
-    let run = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), wait, vload]).unwrap();
+    let run = steady_dram(Interlocks::NONE)
+        .run(&[dma_load(1, 2, 3, 0), wait, vload])
+        .into_result()
+        .unwrap();
     assert_eq!(issue_cycles(&run), [1, 761, 762]);
     assert_eq!(run.issued[1].wanted, 2);
     // without the wait, the vload reads lines the DMA may not have written
-    let err = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), vload]).unwrap_err();
+    let err = steady_dram(Interlocks::NONE)
+        .run(&[dma_load(1, 2, 3, 0), vload])
+        .into_result()
+        .unwrap_err();
     let ScheduleError::Hazards { id: 1, hazards, .. } = err else { panic!("{err}") };
     let raw = |h: &Hazard| matches!(h, Hazard::Data { dep: Dep::Raw, clear_from: 760, .. });
     assert!(matches!(hazards[..], [ref h] if raw(h)), "{hazards:?}");
     // a second transfer on a busy channel is illegal; on another channel it runs alongside
-    let err = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 0)]);
+    let err = steady_dram(Interlocks::NONE)
+        .run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 0)])
+        .into_result();
     let busy = |h: &Hazard| matches!(h, Hazard::Structural { res: Resource::DmaChannel(0), .. });
     let Err(ScheduleError::Hazards { hazards, .. }) = err else { panic!("{err:?}") };
     assert!(hazards.iter().any(busy), "{hazards:?}");
-    let run = steady_dram(Interlocks::NONE).run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 1)]);
+    let run = steady_dram(Interlocks::NONE)
+        .run(&[dma_load(1, 2, 3, 0), dma_load(6, 7, 3, 1)])
+        .into_result();
     assert_eq!(issue_cycles(&run.unwrap()), [1, 2]);
 }
 
@@ -378,9 +397,10 @@ fn random_dram_timing_is_reproducible() {
         let dma = DmaConfig { dram: Dram::Random(dram), ..DmaConfig::default() };
         let cfg = CoreConfig { dma, ..CoreConfig::default(32) };
         let mut core = Core::new(cfg, dma_regs());
-        let first = core.run(&program).unwrap().issued[1].at;
-        // loading the program again restarts the draws
-        assert_eq!(core.run(&program).unwrap().issued[1].at, first);
+        let first = core.run(&program).into_result().unwrap().issued[1].at;
+        // running it again, from the top, restarts the draws
+        core.state_mut().set_pc(0);
+        assert_eq!(core.run(&program).into_result().unwrap().issued[1].at, first);
         first
     };
     // up to 130 cycles of refresh on top of the steady 759
@@ -391,7 +411,8 @@ fn random_dram_timing_is_reproducible() {
 
 #[test]
 fn transfers_the_dma_rejects() {
-    let error = |insn| steady_dram(Interlocks::NONE).run(&[insn]).unwrap_err().to_string();
+    let error =
+        |insn| steady_dram(Interlocks::NONE).run(&[insn]).into_result().unwrap_err().to_string();
     assert_eq!(
         error(dma_load(1, 2, 4, 0)),
         "#0 dma.load x1, x2, x4, ch0: a transfer of 33 bytes isn't a whole number of beats"
@@ -426,7 +447,7 @@ fn pcs(run: &Run) -> Vec<u32> {
 #[test]
 fn taken_branch_runs_its_delay_slot_then_the_target() {
     let program = [addi(1), jal(), addi(2), addi(3), addi(4)];
-    let run = scripted(&[(1, 4)]).run(&program).unwrap();
+    let run = scripted(&[(1, 4)]).run(&program).into_result().unwrap();
     // the delay slot (2) runs, 3 is skipped, and the target issues right behind the slot
     assert_eq!(pcs(&run), [0, 1, 2, 4]);
     assert_eq!(issue_cycles(&run), [1, 2, 3, 4]);
@@ -437,17 +458,17 @@ fn taken_branch_runs_its_delay_slot_then_the_target() {
 fn loops_run_until_the_branch_falls_through() {
     // pc 1 branches back to 0 twice, then falls through to the ecall
     let program = [addi(1), beq(), addi(2), I::Ecall {}, addi(3)];
-    let run = scripted(&[(1, 0), (1, 0)]).run(&program).unwrap();
+    let run = scripted(&[(1, 0), (1, 0)]).run(&program).into_result().unwrap();
     assert_eq!(pcs(&run), [0, 1, 2, 0, 1, 2, 0, 1, 2, 3]);
     assert_eq!(issue_cycles(&run), (1..=10).collect::<Vec<_>>());
 }
 
 #[test]
 fn control_flow_in_a_delay_slot_is_illegal() {
-    let err = scripted(&[(0, 3)]).run(&[jal(), beq(), addi(2), addi(3)]).unwrap_err();
+    let err = scripted(&[(0, 3)]).run(&[jal(), beq(), addi(2), addi(3)]).into_result().unwrap_err();
     assert_eq!(err.to_string(), "#1 beq x1, x2, 0: control flow in a delay slot");
     // after a branch that isn't taken, the next instruction isn't a delay slot
-    assert!(scripted(&[]).run(&[beq(), beq(), addi(2)]).is_ok());
+    assert!(scripted(&[]).run(&[beq(), beq(), addi(2)]).into_result().is_ok());
 }
 
 #[test]
@@ -455,7 +476,32 @@ fn a_redirect_refills_a_slower_fetch() {
     let fetch = FetchConfig { latency: 3, ..FetchConfig::default() };
     let cfg = CoreConfig { fetch, ..CoreConfig::default(32) };
     let state = Fixed { jumps: vec![(0, 3)], ..Fixed::default() };
-    let run = Core::new(cfg, state).run(&[jal(), addi(1), addi(2), addi(3)]).unwrap();
+    let run = Core::new(cfg, state).run(&[jal(), addi(1), addi(2), addi(3)]).into_result().unwrap();
     // the jump issues at 3 and its slot at 4; the target's fetch starts at 4 and takes 3 cycles
     assert_eq!(issue_cycles(&run), [3, 4, 7]);
+}
+
+#[test]
+fn runs_start_at_the_architectural_pc_and_keep_it_current() {
+    let mut core = core(Interlocks::NONE);
+    core.state_mut().set_pc(2);
+    let run = core.run(&[addi(1), addi(2), addi(3), I::Ecall {}]).into_result().unwrap();
+    assert_eq!((pcs(&run), run.stop), (vec![2, 3], Stop::Halt(HaltCause::Ecall)));
+    assert_eq!(core.state().pc, 4);
+    // a taken branch's target is the PC once its delay slot has issued
+    let mut core = scripted(&[(0, 3)]);
+    let run = core.run(&[jal(), addi(1), addi(2), addi(3)]).into_result().unwrap();
+    assert_eq!((pcs(&run), run.stop), (vec![0, 1, 3], Stop::End));
+    assert_eq!(core.state().pc, 4);
+}
+
+#[test]
+fn a_run_says_why_it_stopped() {
+    let cfg = CoreConfig { max_cycles: Some(5), ..CoreConfig::default(32) };
+    let run = Core::new(cfg, Fixed::default()).run(&[addi(1), delay(10), addi(2)]);
+    assert_eq!((pcs(&run), run.stop), (vec![0, 1], Stop::MaxCycles));
+    // an error ends the run with everything that issued before it
+    let run = core(Interlocks::NONE).run(&mxu0_tile(Some(61)));
+    let Stop::Error(ScheduleError::Hazards { id, .. }) = run.stop else { panic!("{:?}", run.stop) };
+    assert_eq!(run.issued.len(), id as usize);
 }

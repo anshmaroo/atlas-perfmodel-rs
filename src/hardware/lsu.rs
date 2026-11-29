@@ -1,5 +1,5 @@
 use crate::hardware::exu::{
-    Access, ExecutionUnit, Loc, Memory, Plan, PlanError, Resource, ScalarRegs, Window,
+    Access, ExecutionUnit, FunctionalModel, Loc, Memory, Plan, PlanError, Resource, Window,
 };
 use crate::hardware::vmem::VmemConfig;
 use crate::isa::{EReg, Exu, Imm12, Instruction, MReg, RegFile, RegRef, XReg};
@@ -101,8 +101,8 @@ impl LoadStoreUnit {
         .into()
     }
 
-    fn word(&self, regs: &dyn ScalarRegs, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
-        let addr = self.vmem.wrap_byte(u64::from(regs.xreg(rs1).wrapping_add(imm.sext() as u32)));
+    fn word(&self, state: &dyn FunctionalModel, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
+        let addr = self.vmem.wrap_byte(u64::from(state.xreg(rs1).wrapping_add(imm.sext() as u32)));
         let start = addr & !3;
         if start + 4 > self.vmem.bytes() {
             let why = "is past the end of VMEM";
@@ -111,8 +111,8 @@ impl LoadStoreUnit {
         Ok(Loc::Mem { mem: Memory::Vmem, start, len: 4 })
     }
 
-    fn lines(&self, regs: &dyn ScalarRegs, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
-        let word = u64::from(regs.xreg(rs1).wrapping_add((imm.sext() << 5) as u32));
+    fn lines(&self, state: &dyn FunctionalModel, rs1: XReg, imm: Imm12) -> Result<Loc, PlanError> {
+        let word = u64::from(state.xreg(rs1).wrapping_add((imm.sext() << 5) as u32));
         let line_bytes = u64::from(self.vmem.line_bytes);
         let line = self.vmem.line_of_word(word);
         let (rows, addr) = (u64::from(self.cfg.rows), line * line_bytes);
@@ -134,7 +134,11 @@ impl LoadStoreUnit {
 }
 
 impl ExecutionUnit for LoadStoreUnit {
-    fn plan(&self, insn: &Instruction, regs: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
+    fn plan(
+        &self,
+        insn: &Instruction,
+        state: &dyn FunctionalModel,
+    ) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Lsu, "{insn} does not issue to the LSU");
         use Instruction as I;
         let plan = match *insn {
@@ -142,13 +146,13 @@ impl ExecutionUnit for LoadStoreUnit {
             | I::Lh { rd, imm, rs1 }
             | I::Lw { rd, imm, rs1 }
             | I::Lbu { rd, imm, rs1 }
-            | I::Lhu { rd, imm, rs1 } => self.load(xreg(rd), self.word(regs, rs1, imm)?, rs1),
-            I::Seld { rd, imm, rs1 } => self.load(ereg(rd), self.word(regs, rs1, imm)?, rs1),
+            | I::Lhu { rd, imm, rs1 } => self.load(xreg(rd), self.word(state, rs1, imm)?, rs1),
+            I::Seld { rd, imm, rs1 } => self.load(ereg(rd), self.word(state, rs1, imm)?, rs1),
             I::Sb { rs2, imm, rs1 } | I::Sh { rs2, imm, rs1 } | I::Sw { rs2, imm, rs1 } => {
-                self.store(self.word(regs, rs1, imm)?, rs2, rs1)
+                self.store(self.word(state, rs1, imm)?, rs2, rs1)
             }
-            I::Vload { vd, imm, rs1 } => self.vload(vd, self.lines(regs, rs1, imm)?, rs1),
-            I::Vstore { vd, imm, rs1 } => self.vstore(vd, self.lines(regs, rs1, imm)?, rs1),
+            I::Vload { vd, imm, rs1 } => self.vload(vd, self.lines(state, rs1, imm)?, rs1),
+            I::Vstore { vd, imm, rs1 } => self.vstore(vd, self.lines(state, rs1, imm)?, rs1),
             _ => unimplemented!("no LSU timing for {insn}"),
         };
         Ok(vec![plan])

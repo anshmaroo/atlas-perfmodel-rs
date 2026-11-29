@@ -245,7 +245,7 @@ fn functional_state_drives_the_timing_core() {
     ];
     let cfg = CoreConfig { interlocks: Interlocks::ALL, ..CoreConfig::default(32) };
     let mut core = Core::new(cfg, State::new());
-    core.run(&program).unwrap();
+    core.run(&program).into_result().unwrap();
     assert_eq!(core.state().read_xrf(4), 0x3f80_3f80);
 
     // a counted loop: real branch outcomes steer fetch
@@ -257,7 +257,7 @@ fn functional_state_drives_the_timing_core() {
         I::Ecall {},
     ];
     let mut core = Core::new(CoreConfig::default(32), State::new());
-    let run = core.run(&program).unwrap();
+    let run = core.run(&program).into_result().unwrap();
     let pcs: Vec<u32> = run.issued.iter().map(|i| i.pc).collect();
     assert_eq!(pcs, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4]);
     assert_eq!(core.state().read_xrf(1), 0);
@@ -287,7 +287,7 @@ fn the_core_reports_faults() {
         I::DmaLoad { rd: x(0), rs1: x(0), rs2: x(3), ch: ch(0) },
     ];
     let mut core = Core::new(CoreConfig::default(32), State::new());
-    let err = core.run(&program).unwrap_err();
+    let err = core.run(&program).into_result().unwrap_err();
     assert!(matches!(err, ScheduleError::Fault { id: 1, fault: Fault::Dram { .. }, .. }), "{err}");
     assert_eq!(
         err.to_string(),

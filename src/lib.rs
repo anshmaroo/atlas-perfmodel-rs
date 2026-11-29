@@ -3,3 +3,4 @@
 pub mod configs;
 pub mod hardware;
 pub mod isa;
+pub mod stats;

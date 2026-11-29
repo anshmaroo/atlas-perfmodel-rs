@@ -1,14 +1,27 @@
-use crate::hardware::core::{CoreConfig, FunctionalModel};
+use crate::hardware::core::CoreConfig;
+use crate::hardware::exu::FunctionalModel;
 
 pub mod atlas;
+pub mod atlas16;
 
-// the configuration the simulator is built for: NPU_CONFIG at build time, atlas by default
-// (build.rs). A new configuration adds its module above and its line here.
-#[cfg(npu_config = "atlas")]
-pub type Selected = atlas::Atlas;
+macro_rules! configurations {
+    ($($name:tt => $config:ty),+ $(,)?) => {
+        $(
+            #[cfg(npu_config = $name)]
+            pub type Selected = $config;
+        )+
 
-#[cfg(npu_config = "atlas16")]
-pub type Selected = atlas::Atlas16;
+        #[cfg(not(any($(npu_config = $name),+)))]
+        compile_error!(concat!("NPU_CONFIG names no configuration; there's", $(" ", $name),+));
+    };
+}
+
+configurations! {
+    "atlas" => atlas::Atlas,
+    "atlas16" => atlas16::Atlas16,
+}
+
+pub const NAME: &str = env!("NPU_CONFIG");
 
 pub trait HardwareConfig {
     // the architectural state

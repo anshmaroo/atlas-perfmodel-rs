@@ -1,6 +1,8 @@
 
 
-use crate::hardware::exu::{Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window};
+use crate::hardware::exu::{
+    Access, ExecutionUnit, FunctionalModel, Plan, PlanError, Resource, Window,
+};
 use crate::isa::{Exu, Instruction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +30,7 @@ impl ScalarUnit {
 }
 
 impl ExecutionUnit for ScalarUnit {
-    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
+    fn plan(&self, insn: &Instruction, _: &dyn FunctionalModel) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Scalar, "{insn} does not issue to the scalar unit");
         
         let written = self.cfg.latency - 1;

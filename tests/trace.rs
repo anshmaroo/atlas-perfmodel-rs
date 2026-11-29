@@ -1,12 +1,13 @@
 // Pipeline trace: stages derived from committed plans, written as Kanata.
-use npu_model_rs::hardware::exu::{ExecutionUnit, ScalarRegs};
+use npu_model_rs::hardware::exu::{ExecutionUnit, FunctionalModel};
 use npu_model_rs::hardware::trace::{Stage, Traced, kanata, stages};
 use npu_model_rs::hardware::vpu::{VectorUnit, VpuConfig};
+use npu_model_rs::isa::arch_state::Fault;
 use npu_model_rs::isa::{Instruction as I, XReg, mp};
 
 struct NoRegs;
 
-impl ScalarRegs for NoRegs {
+impl FunctionalModel for NoRegs {
     fn xreg(&self, _: XReg) -> u32 {
         0
     }
@@ -14,6 +15,17 @@ impl ScalarRegs for NoRegs {
     fn dma_base(&self) -> u32 {
         0
     }
+
+    fn pc(&self) -> u32 {
+        0
+    }
+
+    // only planned, never executed
+    fn execute(&mut self, _: &I, _: u32) -> Result<Option<u32>, Fault> {
+        Ok(None)
+    }
+
+    fn set_pc(&mut self, _: u32) {}
 }
 
 #[test]

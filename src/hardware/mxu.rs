@@ -1,5 +1,5 @@
 use crate::hardware::exu::{
-    Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window,
+    Access, ExecutionUnit, FunctionalModel, Plan, PlanError, Resource, Window,
 };
 use crate::isa::{Acc, EReg, Exu, Instruction, MReg, MRegPair, Mxu, RegFile, RegRef, WBuf};
 
@@ -151,7 +151,7 @@ impl MatrixUnit {
 }
 
 impl ExecutionUnit for MatrixUnit {
-    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
+    fn plan(&self, insn: &Instruction, _: &dyn FunctionalModel) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, self.exu(), "{insn} does not issue to {:?}", self.which);
         use Instruction as I;
         Ok(match *insn {

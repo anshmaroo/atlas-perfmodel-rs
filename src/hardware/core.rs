@@ -1,14 +1,12 @@
-// issue stage, issues instructions in program order, at most one a cycle. the
-// instruction's unit plans it, the scoreboard checks the plans, and the interlock policy decides
-// whether a hazard stalls issue or is a schedule error
+// issue stage 
+// plan + socreboard check + interlock check
+// whether a hazard stalls issue or is a schedule error is determined by interlock policy
 
-// no control flow handled yet. fetch is modeled (see fetch.rs): the first instruction issues
-// after the front end's latency, and ecall/ebreak halt
 use std::fmt;
 
 use crate::hardware::alu::{AluConfig, ScalarUnit};
 use crate::hardware::dma::{DmaConfig, DmaUnit};
-use crate::hardware::exu::{ExecutionUnit, Plan, PlanError, Resource, ScalarRegs};
+use crate::hardware::exu::{ExecutionUnit, FunctionalModel, Plan, PlanError, Resource};
 use crate::hardware::fetch::{FetchConfig, Fetched, InstructionFetch};
 use crate::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use crate::hardware::mxu::{MatrixUnit, MxuConfig};
@@ -17,7 +15,7 @@ use crate::hardware::trace::{self, Traced};
 use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::{VectorUnit, VpuConfig};
 use crate::hardware::xlu::{CrossLaneUnit, XluConfig};
-use crate::isa::arch_state::Fault;
+use crate::isa::arch_state::{Fault, HaltCause};
 use crate::isa::{Exu, Instruction, Mxu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,12 +98,35 @@ pub struct Issued {
     pub target: Option<u32>,
 }
 
-// a straight-line program's schedule
+// a program's schedule
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub issued: Vec<Issued>,
     // cycles from reset until everything is done
     pub cycles: u64,
+    pub stop: Stop,
+}
+
+impl Run { 
+    pub fn into_result(self) -> Result<Run, ScheduleError> {
+        match self.stop {
+            Stop::Error(error) => Err(error),
+            _ => Ok(self),
+        }
+    }
+}
+
+// why a run stopped
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    // an ecall or ebreak issued
+    Halt(HaltCause),
+    // the next instruction would have issued at or past `max_cycles`
+    MaxCycles,
+    // fetch ran past the end of the program
+    End,
+    // an instruction couldn't issue
+    Error(ScheduleError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,13 +171,6 @@ impl fmt::Display for ScheduleError {
 impl std::error::Error for ScheduleError {}
 
 
-pub trait FunctionalModel: ScalarRegs {
-    // applies `insn`, at word address `pc`, and returns the word address it sends control to if
-    // it's a taken branch or a jump (the core runs its delay slot first), or the fault the
-    // hardware would assert on
-    fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault>;
-}
-
 pub fn transfers_control(insn: &Instruction) -> bool {
     use Instruction as I;
     matches!(
@@ -188,7 +202,8 @@ pub struct Core<F> {
     // first cycle the next instruction may issue
     next_issue: u64,
     next_id: InsnId,
-    halted: bool,
+    // why the current run stopped, once it has
+    stop: Option<Stop>,
     // every issued instruction's stages, for the pipeline trace
     trace: Vec<Traced>,
 }
@@ -209,7 +224,7 @@ impl<F: FunctionalModel> Core<F> {
             state,
             next_issue: 0,
             next_id: 0,
-            halted: false,
+            stop: None,
             trace: Vec::new(),
         }
     }
@@ -223,17 +238,31 @@ impl<F: FunctionalModel> Core<F> {
         &self.state
     }
 
-    // runs a straight-line program from reset, stopping at the first error
-    pub fn run(&mut self, program: &[Instruction]) -> Result<Run, ScheduleError> {
-        self.load(program)?;
-        let issued: Vec<_> = std::iter::from_fn(|| self.step()).collect::<Result<_, _>>()?;
-        let cycles = issued.iter().map(|i| i.done + 1).max().unwrap_or(0);
-        let cycles = self.cfg.max_cycles.map_or(cycles, |max| cycles.min(max));
-        Ok(Run { issued, cycles })
+    // to preload memory or set the PC before a run
+    pub fn state_mut(&mut self) -> &mut F {
+        &mut self.state
     }
 
-    // restarts timing with `program` in instruction memory, fetching from word 0. Architectural
-    // state is the functional model's
+    // runs "program" from the architectural state's PC until it stops, for whatever reason: an
+    // error ends the run with what issued before it
+    pub fn run(&mut self, program: &[Instruction]) -> Run {
+        let mut issued = Vec::new();
+        let stop = match self.load(program) {
+            Err(error) => Stop::Error(error),
+            Ok(()) => {
+                while let Some(Ok(insn)) = self.step() {
+                    issued.push(insn);
+                }
+                self.stop.clone().expect("a run stops for a reason")
+            }
+        };
+        let cycles = issued.iter().map(|i| i.done + 1).max().unwrap_or(0);
+        let cycles = self.cfg.max_cycles.map_or(cycles, |max| cycles.min(max));
+        Run { issued, cycles, stop }
+    }
+
+    // restarts timing with "program" in instruction memory from word 0, fetching from the
+    // architectural state's PC. Architectural state is the functional model's
     pub fn load(&mut self, program: &[Instruction]) -> Result<(), ScheduleError> {
         let imem_words = self.cfg.fetch.imem_words;
         if program.len() > imem_words as usize {
@@ -241,22 +270,29 @@ impl<F: FunctionalModel> Core<F> {
         }
         self.fetch = InstructionFetch::new(self.cfg.fetch);
         self.fetch.load(program);
+        self.fetch.jump(self.state.pc());
         self.sb = Scoreboard::new(self.cfg.mrf_banks, self.cfg.vmem);
         // restart the DMA's random DRAM timing so a run is reproducible
         self.dma = DmaUnit::new(self.cfg.dma, self.cfg.vmem, self.cfg.clock_ghz);
-        (self.next_issue, self.next_id, self.halted) = (0, 0, false);
+        (self.next_issue, self.next_id, self.stop) = (0, 0, None);
         self.trace.clear();
         Ok(())
     }
 
-    // fetches and issues the next instruction; None once the program has ended, halted, or
-    // reached `max_cycles`
+    // fetches and issues the next instruction; None once the run has stopped (see `Stop`)
     pub fn step(&mut self) -> Option<Result<Issued, ScheduleError>> {
-        if self.halted {
+        if self.stop.is_some() {
             return None;
         }
-        let fetched = self.fetch.next()?;
-        self.issue(fetched).transpose()
+        let Some(fetched) = self.fetch.next() else {
+            self.stop = Some(Stop::End);
+            return None;
+        };
+        let issued = self.issue(fetched);
+        if let Err(error) = &issued {
+            self.stop = Some(Stop::Error(error.clone()));
+        }
+        issued.transpose()
     }
 
     fn issue(
@@ -278,8 +314,12 @@ impl<F: FunctionalModel> Core<F> {
         let plans: Vec<Plan> = legal.iter().map(|&i| all[i].clone()).collect();
 
         // ecall and ebreak halt as they reach issue, without waiting out a delay
-        let halts = matches!(insn, Instruction::Ecall { .. } | Instruction::Ebreak { .. });
-        let wanted = if halts { ready } else { ready.max(self.next_issue) };
+        let halts = match insn {
+            Instruction::Ecall {} => Some(HaltCause::Ecall),
+            Instruction::Ebreak {} => Some(HaltCause::Ebreak),
+            _ => None,
+        };
+        let wanted = if halts.is_some() { ready } else { ready.max(self.next_issue) };
         // dma.wait holds issue until its channel is free, whatever the interlock policy
         let fence = match insn {
             Instruction::DmaWait { ch } => self.sb.free_from(Resource::DmaChannel(ch.idx())),
@@ -288,15 +328,14 @@ impl<F: FunctionalModel> Core<F> {
         let interlocks = self.cfg.interlocks;
         let (at, i) = self.sb.earliest(&plans, wanted.max(fence), |h| interlocks.stalls(h));
         if self.cfg.max_cycles.is_some_and(|max| at >= max) {
-            self.halted = true;
+            self.stop = Some(Stop::MaxCycles);
             return Ok(None);
         }
         let hazards = self.sb.conflicts(&plans[i], at);
         if !hazards.is_empty() {
             return Err(ScheduleError::Hazards { id, insn, at, hazards });
         }
-        // the functional model runs at issue, so later instructions see this one's results. It
-        // runs before the timing is committed, so a faulting instruction leaves none behind
+        // the functional model runs at issue so later instructions see this one's results
         let target = (self.state.execute(&insn, pc))
             .map_err(|fault| ScheduleError::Fault { id, insn, fault })?;
         assert!(target.is_none() || transfers_control(&insn), "{insn} can't redirect control");
@@ -309,11 +348,12 @@ impl<F: FunctionalModel> Core<F> {
         self.sb.commit(&plan, at, id);
         self.sb.retire(at);
         self.fetch.issued(at, target);
+        self.state.set_pc(self.fetch.pc());
 
         let delay = delay(&insn);
         self.next_issue = at + 1 + delay;
         self.next_id += 1;
-        self.halted = halts;
+        self.stop = halts.map(Stop::Halt);
         let done = at + u64::from(plan.end()).max(delay);
         Ok(Some(Issued { id, pc, insn, wanted, at, plan: legal[i], done, target }))
     }

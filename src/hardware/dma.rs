@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use crate::hardware::dram::{Dram, DramModel};
 use crate::hardware::exu::{
-    Access, ExecutionUnit, Loc, Memory, Plan, PlanError, Resource, ScalarRegs, Window,
+    Access, ExecutionUnit, FunctionalModel, Loc, Memory, Plan, PlanError, Resource, Window,
 };
 use crate::hardware::vmem::VmemConfig;
 use crate::isa::{Channel, Exu, Instruction, RegFile, RegRef, XReg};
@@ -47,11 +47,11 @@ impl DmaUnit {
         Self { cfg, vmem, dram: RefCell::new(cfg.dram.model(clock_ghz)) }
     }
 
-    fn transfer(&self, regs: &dyn ScalarRegs, t: Transfer) -> Result<Plan, PlanError> {
-        let bytes = regs.xreg(t.size);
+    fn transfer(&self, state: &dyn FunctionalModel, t: Transfer) -> Result<Plan, PlanError> {
+        let bytes = state.xreg(t.size);
         self.beats(bytes)?;
-        let vmem = self.vmem_range(regs.xreg(t.vmem), bytes)?;
-        let dram = self.dram_range(regs.dma_base(), regs.xreg(t.dram), bytes)?;
+        let vmem = self.vmem_range(state.xreg(t.vmem), bytes)?;
+        let dram = self.dram_range(state.dma_base(), state.xreg(t.dram), bytes)?;
         let (from, to) = if t.to_vmem { (dram, vmem) } else { (vmem, dram) };
         let accesses = vec![
             Access::read(xreg(t.vmem), Window::once(0)),
@@ -109,17 +109,21 @@ fn lasting(mut plan: Plan, cycles: u64) -> Plan {
 }
 
 impl ExecutionUnit for DmaUnit {
-    fn plan(&self, insn: &Instruction, regs: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
+    fn plan(
+        &self,
+        insn: &Instruction,
+        state: &dyn FunctionalModel,
+    ) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Dma, "{insn} does not issue to the DMA");
         use Instruction as I;
         let plan = match *insn {
             I::DmaLoad { rd, rs1, rs2, ch } => {
                 let t = Transfer { vmem: rd, dram: rs1, size: rs2, ch, to_vmem: true };
-                self.transfer(regs, t)?
+                self.transfer(state, t)?
             }
             I::DmaStore { rd, rs1, rs2, ch } => {
                 let t = Transfer { vmem: rs1, dram: rd, size: rs2, ch, to_vmem: false };
-                self.transfer(regs, t)?
+                self.transfer(state, t)?
             }
             // writes dma.base at issue, without the engine or a channel
             I::DmaConfig { rs1, .. } => vec![Access::read(xreg(rs1), Window::once(0))].into(),

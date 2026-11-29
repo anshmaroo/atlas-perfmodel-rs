@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::hardware::vmem::VmemConfig;
 use crate::hardware::vpu::LaneBox;
+use crate::isa::arch_state::Fault;
 use crate::isa::{Exu, Instruction, Mxu, RegFile, RegRef, XReg};
 
 
@@ -213,11 +214,13 @@ impl From<Vec<Access>> for Plan {
     }
 }
 
-// scalar register values at issue, read from architectural state
-pub trait ScalarRegs {
+// architectural state the timing model uses
+pub trait FunctionalModel {
     fn xreg(&self, r: XReg) -> u32;
-    // the high word of DMA's DRAM addresses
     fn dma_base(&self) -> u32;
+    fn pc(&self) -> u32;
+    fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault>;
+    fn set_pc(&mut self, pc: u32);
 }
 
 // why a unit can't plan an instruction
@@ -239,7 +242,7 @@ impl fmt::Display for PlanError {
 }
 
 pub trait ExecutionUnit {
-    fn plan(&self, insn: &Instruction, regs: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError>;
+    fn plan(&self, insn: &Instruction, state: &dyn FunctionalModel) -> Result<Vec<Plan>, PlanError>;
 
 
     // resolve a speculative plan for a unit whose timing depends on when the instruction issues

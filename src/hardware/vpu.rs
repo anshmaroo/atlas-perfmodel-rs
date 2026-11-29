@@ -1,5 +1,5 @@
 use crate::hardware::exu::{
-    Access, ExecutionUnit, Plan, PlanError, Resource, ScalarRegs, Window,
+    Access, ExecutionUnit, FunctionalModel, Plan, PlanError, Resource, Window,
 };
 use crate::isa::{EReg, Exu, Instruction, MReg, MRegPair, RegFile, RegRef};
 
@@ -201,7 +201,7 @@ impl VectorUnit {
 }
 
 impl ExecutionUnit for VectorUnit {
-    fn plan(&self, insn: &Instruction, _: &dyn ScalarRegs) -> Result<Vec<Plan>, PlanError> {
+    fn plan(&self, insn: &Instruction, _: &dyn FunctionalModel) -> Result<Vec<Plan>, PlanError> {
         assert_eq!(insn.spec().exu, Exu::Vector, "{insn} does not issue to the VPU");
         use Instruction as I;
         use LaneBox as L;

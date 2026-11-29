@@ -1,7 +1,6 @@
 use tch::{Device, Kind, Tensor};
 
-use crate::hardware::core::FunctionalModel;
-use crate::hardware::exu::ScalarRegs;
+use crate::hardware::exu::FunctionalModel;
 use crate::isa::arch_state::{ArchState, Fault, HaltCause};
 use crate::isa::{Acc, Imm12, Instruction, MReg, MRegPair, Mxu, WBuf, XReg};
 
@@ -419,7 +418,7 @@ fn fill(view: &Tensor, imm: u32) {
     let _ = view.shallow_clone().fill_(i64::from(imm as u16 as i16));
 }
 
-impl<const W: usize, const I: usize, const V: usize, const D: usize> ScalarRegs
+impl<const W: usize, const I: usize, const V: usize, const D: usize> FunctionalModel
     for ArchState<W, I, V, D>
 {
     fn xreg(&self, r: XReg) -> u32 {
@@ -429,12 +428,16 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ScalarRegs
     fn dma_base(&self) -> u32 {
         self.read_dma_base()
     }
-}
 
-impl<const W: usize, const I: usize, const V: usize, const D: usize> FunctionalModel
-    for ArchState<W, I, V, D>
-{
+    fn pc(&self) -> u32 {
+        self.read_pc()
+    }
+
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault> {
         self.exec(insn, pc)
+    }
+
+    fn set_pc(&mut self, pc: u32) {
+        self.write_pc(pc);
     }
 }

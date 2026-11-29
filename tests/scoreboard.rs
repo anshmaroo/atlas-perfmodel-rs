@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use npu_model_rs::hardware::alu::{AluConfig, ScalarUnit};
 use npu_model_rs::hardware::dma::{DmaConfig, DmaUnit};
 use npu_model_rs::hardware::dram::{Dram, DramTiming};
-use npu_model_rs::hardware::exu::{ExecutionUnit, Loc, Memory, Plan, Resource, ScalarRegs};
+use npu_model_rs::hardware::exu::{ExecutionUnit, FunctionalModel, Loc, Memory, Plan, Resource};
+use npu_model_rs::isa::arch_state::Fault;
 use npu_model_rs::hardware::lsu::{LoadStoreUnit, LsuConfig};
 use npu_model_rs::hardware::mxu::{MatrixUnit, MxuConfig};
 use npu_model_rs::hardware::scoreboard::{Dep, Hazard, Scoreboard};
@@ -23,7 +24,7 @@ const BANKS: u8 = 32;
 // words) in VMEM bank i % 6, 1 KiB further in for each lap of the banks. x31 is 1024, a DMA size.
 struct Fixture;
 
-impl ScalarRegs for Fixture {
+impl FunctionalModel for Fixture {
     fn xreg(&self, r: XReg) -> u32 {
         match u32::from(r.idx()) {
             31 => 1024,
@@ -34,12 +35,23 @@ impl ScalarRegs for Fixture {
     fn dma_base(&self) -> u32 {
         0
     }
+
+    fn pc(&self) -> u32 {
+        0
+    }
+
+    // only planned, never executed
+    fn execute(&mut self, _: &I, _: u32) -> Result<Option<u32>, Fault> {
+        Ok(None)
+    }
+
+    fn set_pc(&mut self, _: u32) {}
 }
 
 // every register 1024: a register-aligned word address, an in-range byte address, and a DMA size
 struct Uniform;
 
-impl ScalarRegs for Uniform {
+impl FunctionalModel for Uniform {
     fn xreg(&self, _: XReg) -> u32 {
         1024
     }
@@ -47,6 +59,17 @@ impl ScalarRegs for Uniform {
     fn dma_base(&self) -> u32 {
         0
     }
+
+    fn pc(&self) -> u32 {
+        0
+    }
+
+    // only planned, never executed
+    fn execute(&mut self, _: &I, _: u32) -> Result<Option<u32>, Fault> {
+        Ok(None)
+    }
+
+    fn set_pc(&mut self, _: u32) {}
 }
 
 // DRAM timing without the random part: a 1 KiB transfer takes 46 + 31 * 23 = 759 cycles
@@ -56,7 +79,7 @@ fn plans(insn: I) -> Vec<Plan> {
     plans_with(insn, &Fixture)
 }
 
-fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
+fn plans_with(insn: I, state: &dyn FunctionalModel) -> Vec<Plan> {
     let mxu = |which| MatrixUnit::new(which, MxuConfig::default(which, ROWS));
     let lsu = LoadStoreUnit::new(LsuConfig::default(ROWS), VmemConfig::default());
     let dma = dma();
@@ -69,7 +92,7 @@ fn plans_with(insn: I, regs: &dyn ScalarRegs) -> Vec<Plan> {
         Exu::Lsu => &lsu,
         Exu::Dma => &dma,
     };
-    unit.plan(&insn, regs).unwrap()
+    unit.plan(&insn, state).unwrap()
 }
 
 fn dma() -> DmaUnit {
