@@ -433,6 +433,14 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> FunctionalM
         self.read_pc()
     }
 
+    fn fetch(&mut self) -> Option<Instruction> {
+        let insn = Instruction::decode(self.read_imem_word(self.read_pc())).ok();
+        if insn.is_none() {
+            self.halt(HaltCause::Illegal);
+        }
+        insn
+    }
+
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault> {
         self.exec(insn, pc)
     }

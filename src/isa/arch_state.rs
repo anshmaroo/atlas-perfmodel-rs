@@ -176,6 +176,8 @@ pub enum HaltCause {
 // an architectural access the hardware would assert on
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
+    // IMEM bytes [start, start + len) run past the end of IMEM
+    Imem { start: u64, len: u64 },
     // VMEM bytes [start, start + len) run past the end of VMEM
     Vmem { start: u64, len: u64 },
     // bytes [address, address + len) leave the DRAM window
@@ -185,6 +187,9 @@ pub enum Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Imem { start, len } => {
+                write!(f, "imem [{start:#x}..{:#x}) runs past the end of IMEM", start + len)
+            }
             Self::Vmem { start, len } => {
                 write!(f, "vmem [{start:#x}..{:#x}) runs past the end of VMEM", start + len)
             }
@@ -343,8 +348,9 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         self.pc
     }
 
+    // the PC addresses IMEM's words, and wraps within them
     pub fn write_pc(&mut self, pc: u32) {
-        self.pc = pc;
+        self.pc = pc % (IMEM_SIZE / 4) as u32;
     }
 
     pub fn read_dma_base(&self) -> u32 {
@@ -377,7 +383,11 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
         self.halted
     }
 
+    // an illegal instruction's PC goes in CSR_ILLEGAL_PC
     pub fn halt(&mut self, cause: HaltCause) {
+        if cause == HaltCause::Illegal {
+            self.csrs[csr_index(CSR_ILLEGAL_PC)] = self.pc;
+        }
         self.halted = Some(cause);
     }
 
@@ -419,6 +429,20 @@ impl<const MACHINE_WIDTH: usize, const IMEM_SIZE: usize, const VMEM_SIZE: usize,
 
     pub fn imem_mut(&mut self) -> &mut [u8; IMEM_SIZE] {
         &mut self.imem
+    }
+
+    // the instruction word at word address `pc`
+    pub fn read_imem_word(&self, pc: u32) -> u32 {
+        let at = 4 * (pc as usize % (IMEM_SIZE / 4));
+        u32::from_le_bytes(self.imem[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    // a program's words, little-endian, from IMEM byte offset `start`
+    pub fn write_imem(&mut self, start: usize, data: &[u8]) -> Result<(), Fault> {
+        let fault = Fault::Imem { start: start as u64, len: data.len() as u64 };
+        let end = start.checked_add(data.len()).filter(|&end| end <= IMEM_SIZE).ok_or(fault)?;
+        self.imem[start..end].copy_from_slice(data);
+        Ok(())
     }
 
     // `len` bytes at VMEM byte offset `start`

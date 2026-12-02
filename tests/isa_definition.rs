@@ -1,7 +1,7 @@
 // ISA semantics on the architectural state, and the functional model driving the timing core.
 use npu_model_rs::hardware::core::{Core, CoreConfig, Interlocks};
-use npu_model_rs::hardware::core::ScheduleError;
-use npu_model_rs::isa::arch_state::{ArchState, CSR_STATUS, Fault, HaltCause};
+use npu_model_rs::hardware::core::{ScheduleError, Stop};
+use npu_model_rs::isa::arch_state::{ArchState, CSR_ILLEGAL_PC, CSR_STATUS, Fault, HaltCause};
 use npu_model_rs::isa::{
     BImm, Imm12, Imm16, Imm20, Instruction as I, JImm, UImm5, acc, ch, e, m, mp, w, x,
 };
@@ -21,6 +21,14 @@ fn run(state: &mut State, program: &[I]) {
     for insn in program {
         state.exec(insn, 0).unwrap();
     }
+}
+
+// zeroed state with "program" in IMEM from word 0
+fn loaded(program: &[I]) -> State {
+    let mut state = State::new();
+    let words: Vec<u8> = program.iter().flat_map(|insn| insn.encode().to_le_bytes()).collect();
+    state.write_imem(0, &words).unwrap();
+    state
 }
 
 fn floats(t: &Tensor) -> Vec<f32> {
@@ -244,8 +252,8 @@ fn functional_state_drives_the_timing_core() {
         I::Lw { rd: x(4), imm: imm(0), rs1: x(3) },
     ];
     let cfg = CoreConfig { interlocks: Interlocks::ALL, ..CoreConfig::default(32) };
-    let mut core = Core::new(cfg, State::new());
-    core.run(&program).into_result().unwrap();
+    let mut core = Core::new(cfg, loaded(&program));
+    core.run().into_result().unwrap();
     assert_eq!(core.state().read_xrf(4), 0x3f80_3f80);
 
     // a counted loop: real branch outcomes steer fetch
@@ -256,12 +264,27 @@ fn functional_state_drives_the_timing_core() {
         I::Addi { rd: x(0), rs1: x(0), imm: imm(0) },                 // delay slot
         I::Ecall {},
     ];
-    let mut core = Core::new(CoreConfig::default(32), State::new());
-    let run = core.run(&program).into_result().unwrap();
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let run = core.run().into_result().unwrap();
     let pcs: Vec<u32> = run.issued.iter().map(|i| i.pc).collect();
     assert_eq!(pcs, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4]);
     assert_eq!(core.state().read_xrf(1), 0);
     assert_eq!(core.state().halted(), Some(HaltCause::Ecall));
+}
+
+#[test]
+fn illegal_instructions_halt() {
+    // past the end of a program, IMEM reads zero, which isn't an instruction
+    let program = [I::Addi { rd: x(1), rs1: x(0), imm: imm(5) }];
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let run = core.run();
+    assert_eq!((run.issued.len(), run.stop), (1, Stop::Halt(HaltCause::Illegal)));
+    let state = core.state();
+    assert_eq!((state.read_xrf(1), state.read_pc()), (5, 1));
+    assert_eq!((state.read_csr(CSR_STATUS), state.read_csr(CSR_ILLEGAL_PC)), (0b11, 1));
+    // a program has to fit in IMEM
+    let fault = State::new().write_imem(0x1_fffc, &[0; 8]).unwrap_err();
+    assert_eq!(fault.to_string(), "imem [0x1fffc..0x20004) runs past the end of IMEM");
 }
 
 #[test]
@@ -286,8 +309,8 @@ fn the_core_reports_faults() {
         I::Addi { rd: x(3), rs1: x(0), imm: imm(64) },
         I::DmaLoad { rd: x(0), rs1: x(0), rs2: x(3), ch: ch(0) },
     ];
-    let mut core = Core::new(CoreConfig::default(32), State::new());
-    let err = core.run(&program).into_result().unwrap_err();
+    let mut core = Core::new(CoreConfig::default(32), loaded(&program));
+    let err = core.run().into_result().unwrap_err();
     assert!(matches!(err, ScheduleError::Fault { id: 1, fault: Fault::Dram { .. }, .. }), "{err}");
     assert_eq!(
         err.to_string(),

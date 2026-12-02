@@ -1,9 +1,5 @@
-// Runs a program through the timing model and the functional model, and reports it the way the
-// Python reference model does. It's built for one hardware configuration (src/configs): atlas,
-// or the one NPU_CONFIG names at build time.
-//
 //   cargo run                                built-in example program
-//   cargo run -- program.bin                 raw little-endian instruction words
+//   cargo run -- program.bin                 raw little-endian instruction words, into IMEM at 0
 //   cargo run -- [program.bin] --interlocked stall on hazards instead of reporting them
 //   cargo run -- [program.bin] -o trace.log  also write a pipeline trace (Kanata, for Konata)
 //   cargo run -- [program.bin] --json out.json  also write the results as JSON
@@ -87,7 +83,7 @@ fn main() -> ExitCode {
     };
     let mut state = Selected::state();
     state.write_pc(pc);
-    if let Err(err) = preload_memory(&mut state, &dram, &vmem) {
+    if let Err(err) = preload_memory(&mut state, &program, &dram, &vmem) {
         eprintln!("{err}");
         return ExitCode::FAILURE;
     }
@@ -95,7 +91,7 @@ fn main() -> ExitCode {
     let rule = "=".repeat(60);
     println!("{rule}\nNPU Performance Model - Simulation\n{rule}\n");
     println!("ISA loaded with {} operations", Mnemonic::COUNT);
-    println!("Program loaded with {} instructions", program.len());
+    println!("Program loaded with {} instructions", program.len() / 4);
     println!("\nHardware configured:");
     println!("  - Configuration: {} (tile {w}x{w})", configs::NAME, w = State::WIDTH);
     println!("  - Fetch width: 1 instruction/cycle (in-order)");
@@ -109,7 +105,7 @@ fn main() -> ExitCode {
     (cfg.interlocks, cfg.trace, cfg.max_cycles) = (interlocks, trace_path.is_some(), max_cycles);
     let mut core = Core::new(cfg, state);
     let start = Instant::now();
-    let run = core.run(&program);
+    let run = core.run();
     let wall_seconds = start.elapsed().as_secs_f64();
     let stats = run.stats();
     let mut status = ExitCode::SUCCESS;
@@ -156,12 +152,15 @@ fn preload(arg: &str) -> Option<(String, u64)> {
     Some((path.to_owned(), number(at)?))
 }
 
-// each file's bytes at its DRAM physical address or VMEM byte offset
+// the program at IMEM word 0 and each file's bytes at its DRAM physical address or VMEM byte
+// offset
 fn preload_memory(
     state: &mut State,
+    program: &[u8],
     dram: &[(String, u64)],
     vmem: &[(String, u64)],
 ) -> Result<(), String> {
+    state.write_imem(0, program).map_err(|fault| format!("program: {fault}"))?;
     let read = |path: &str| std::fs::read(path).map_err(|err| format!("{path}: {err}"));
     for (path, at) in dram {
         state.write_dram(*at, &read(path)?).map_err(|fault| format!("{path}: {fault}"))?;
@@ -210,7 +209,6 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
     let (stop, halt, error) = match &run.stop {
         Stop::Halt(cause) => ("halt", quoted(halt_name(*cause)), null()),
         Stop::MaxCycles => ("max_cycles", null(), null()),
-        Stop::End => ("end", null(), null()),
         Stop::Error(err) => ("error", null(), quoted(&err.to_string())),
     };
     let utilization: Vec<String> = (stats.units.iter())
@@ -275,26 +273,20 @@ fn torch_uint8(bytes: &[u8]) -> String {
     format!("tensor([{body}], dtype=torch.uint8)")
 }
 
-// a program binary: instruction words, little-endian
-fn load(path: &str) -> Result<Vec<I>, String> {
+// a program binary: instruction words, little-endian. They're decoded as they're fetched, so an
+// illegal one halts the run there, as on the hardware.
+fn load(path: &str) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
     if bytes.len() % 4 != 0 {
         return Err(format!("{} bytes isn't a whole number of instructions", bytes.len()));
     }
-    (bytes.as_chunks::<4>().0.iter().enumerate())
-        .map(|(i, &word)| {
-            I::decode(u32::from_le_bytes(word)).map_err(|err| format!("instruction {i}: {err}"))
-        })
-        .collect()
+    Ok(bytes)
 }
 
-// Two MXU0 tiles double-buffered across both weight slots, the first result unpacked and
-// exponentiated by the VPU as it's popped. Statically scheduled: the delays are the stalls an
-// interlocked machine would take.
-fn example() -> Vec<I> {
+fn example() -> Vec<u8> {
     let imm = |v| Imm12::new(v).unwrap();
     let delay = |n| I::Delay { imm: imm(n) };
-    vec![
+    let program = [
         I::Seli { rd: e(1), imm: imm(0) },
         I::VmatpushWeightMxu0 { vd: w(0), vs1: m(0) },
         I::VmatmulMxu0 { vd: acc(0), vs1: m(2), vs2: w(0) },
@@ -309,5 +301,6 @@ fn example() -> Vec<I> {
         I::VexpBf16 { vd: mp(14), vs1: mp(12) },
         delay(24),
         I::VmatpopFp8AccMxu0 { vd: m(11), vs2: acc(1), es1: e(1) },
-    ]
+    ];
+    program.iter().flat_map(|insn| insn.encode().to_le_bytes()).collect()
 }

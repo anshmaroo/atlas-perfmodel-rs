@@ -219,6 +219,7 @@ pub trait FunctionalModel {
     fn xreg(&self, r: XReg) -> u32;
     fn dma_base(&self) -> u32;
     fn pc(&self) -> u32;
+    fn fetch(&mut self) -> Option<Instruction>;
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault>;
     fn set_pc(&mut self, pc: u32);
 }
