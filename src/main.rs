@@ -8,6 +8,7 @@
 //   cargo run -- [program.bin] --dram FILE@ADDR  preload a file's bytes at a DRAM physical address
 //   cargo run -- [program.bin] --vmem FILE@OFFSET  preload a file's bytes at a VMEM byte offset
 //   NPU_CONFIG=name cargo run -- ...         build for another configuration
+//   cargo run --features rtl-numerics -- ... compute as the RTL does, bit for bit, not as PyTorch
 //
 // --dram and --vmem repeat; numbers are decimal or 0x hex.
 
@@ -18,6 +19,7 @@ use std::time::Instant;
 use npu_model_rs::configs::{self, HardwareConfig, Selected};
 use npu_model_rs::hardware::core::{Core, Interlocks, Run, Stop};
 use npu_model_rs::isa::arch_state::HaltCause;
+use npu_model_rs::isa::numerics;
 use npu_model_rs::isa::{Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
 use npu_model_rs::stats::{Stats, UNITS};
 use tch::Kind;
@@ -93,7 +95,8 @@ fn main() -> ExitCode {
     println!("ISA loaded with {} operations", Mnemonic::COUNT);
     println!("Program loaded with {} instructions", program.len() / 4);
     println!("\nHardware configured:");
-    println!("  - Configuration: {} (tile {w}x{w})", configs::NAME, w = State::WIDTH);
+    let (config, numerics, w) = (configs::NAME, numerics::NAME, State::WIDTH);
+    println!("  - Configuration: {config} (tile {w}x{w}, {numerics} numerics)");
     println!("  - Fetch width: 1 instruction/cycle (in-order)");
     let units: Vec<String> = UNITS.iter().map(|(_, ty, name)| format!("'{ty}({name})'")).collect();
     println!("  - Execution units: [{}]", units.join(", "));
@@ -217,6 +220,7 @@ fn json(program: &str, run: &Run, stats: &Stats, pc: u32, wall_seconds: f64) -> 
     let fields = [
         ("program", quoted(program)),
         ("hardware", quoted(configs::NAME)),
+        ("numerics", quoted(numerics::NAME)),
         ("tile", State::WIDTH.to_string()),
         ("cycles", stats.cycles.to_string()),
         ("instructions", stats.instructions.to_string()),
