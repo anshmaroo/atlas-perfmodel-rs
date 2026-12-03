@@ -107,6 +107,8 @@ pub fn inner_product_dot(a: &[u8], w: &[u8], partial: u16) -> u16 {
     let mut lead = bit_length(magnitude) - 1;
     let shift = (lead - 7).max(0);
     let (mut sig, remainder) = (magnitude >> shift, magnitude & ((1 << shift) - 1));
+    // the RTL's INToRecFN normalizes sums shorter than eight bits
+    sig <<= (7 - lead).max(0);
     if shift > 0 {
         let half = 1 << (shift - 1);
         if remainder > half || (remainder == half && sig & 1 != 0) {

@@ -7,10 +7,14 @@
 //   cargo run -- [program.bin] --pc N        start at word address N instead of 0
 //   cargo run -- [program.bin] --dram FILE@ADDR  preload a file's bytes at a DRAM physical address
 //   cargo run -- [program.bin] --vmem FILE@OFFSET  preload a file's bytes at a VMEM byte offset
+//   cargo run -- [program.bin] --dump-dram FILE@ADDR:LEN  after the run, write LEN bytes of DRAM
+//                                            from a physical address to a file
+//   cargo run -- [program.bin] --dump-vmem FILE@OFFSET:LEN  after the run, write LEN bytes of VMEM
+//                                            from a byte offset to a file
 //   NPU_CONFIG=name cargo run -- ...         build for another configuration
 //   cargo run --features rtl-numerics -- ... compute as the RTL does, bit for bit, not as PyTorch
 //
-// --dram and --vmem repeat; numbers are decimal or 0x hex.
+// --dram, --vmem, --dump-dram and --dump-vmem repeat; numbers are decimal or 0x hex.
 
 use std::fmt::Write;
 use std::process::ExitCode;
@@ -18,6 +22,7 @@ use std::time::Instant;
 
 use npu_model_rs::configs::{self, HardwareConfig, Selected};
 use npu_model_rs::hardware::core::{Core, Interlocks, Run, Stop};
+use npu_model_rs::hardware::exu::Memory;
 use npu_model_rs::isa::arch_state::HaltCause;
 use npu_model_rs::isa::numerics;
 use npu_model_rs::isa::{Imm12, Instruction as I, Mnemonic, acc, e, m, mp, w};
@@ -28,7 +33,8 @@ type State = <Selected as HardwareConfig>::State;
 
 const USAGE: &str = "usage: npu-model-rs [program.bin] [--interlocked] [-o|--output trace.log] \
                      [--json out.json] [--max-cycles N] [--pc N] [--dram FILE@ADDR]... \
-                     [--vmem FILE@OFFSET]...";
+                     [--vmem FILE@OFFSET]... [--dump-dram FILE@ADDR:LEN]... \
+                     [--dump-vmem FILE@OFFSET:LEN]...";
 
 fn main() -> ExitCode {
     let usage = || {
@@ -38,6 +44,7 @@ fn main() -> ExitCode {
     let (mut interlocks, mut max_cycles, mut pc) = (Interlocks::NONE, None, 0);
     let (mut trace_path, mut json_path) = (None, None);
     let (mut dram, mut vmem, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dumps = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -56,6 +63,14 @@ fn main() -> ExitCode {
             },
             "--vmem" => match args.next().as_deref().and_then(preload) {
                 Some(at) => vmem.push(at),
+                None => return usage(),
+            },
+            "--dump-dram" => match args.next().and_then(|arg| dump(Memory::Dram, &arg)) {
+                Some(range) => dumps.push(range),
+                None => return usage(),
+            },
+            "--dump-vmem" => match args.next().and_then(|arg| dump(Memory::Vmem, &arg)) {
+                Some(range) => dumps.push(range),
                 None => return usage(),
             },
             "-o" | "--output" => match args.next() {
@@ -119,6 +134,10 @@ fn main() -> ExitCode {
         }
         _ => report(&stats, core.state()),
     }
+    if let Err(err) = dump_memory(core.state(), &dumps) {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
     if let Some(path) = json_path {
         let name = paths.first().map_or("(built-in example)", String::as_str);
         let json = json(name, &run, &stats, core.state().read_pc(), wall_seconds);
@@ -155,6 +174,13 @@ fn preload(arg: &str) -> Option<(String, u64)> {
     Some((path.to_owned(), number(at)?))
 }
 
+// FILE@ADDR:LEN: a file to dump a memory's bytes into, where they start, and how many
+fn dump(memory: Memory, arg: &str) -> Option<(Memory, String, u64, u64)> {
+    let (path, range) = arg.rsplit_once('@')?;
+    let (at, len) = range.split_once(':')?;
+    Some((memory, path.to_owned(), number(at)?, number(len)?))
+}
+
 // the program at IMEM word 0 and each file's bytes at its DRAM physical address or VMEM byte
 // offset
 fn preload_memory(
@@ -171,6 +197,20 @@ fn preload_memory(
     for (path, at) in vmem {
         let at = usize::try_from(*at).map_err(|_| format!("{path}: VMEM offset {at:#x}"))?;
         state.write_vmem(at, &read(path)?).map_err(|fault| format!("{path}: {fault}"))?;
+    }
+    Ok(())
+}
+
+// each dump's bytes, from DRAM at a physical address or VMEM at a byte offset, into its file
+fn dump_memory(state: &State, dumps: &[(Memory, String, u64, u64)]) -> Result<(), String> {
+    for (memory, path, at, len) in dumps {
+        let bytes = match memory {
+            Memory::Dram => state.read_dram(*at, *len as usize),
+            Memory::Vmem => state.read_vmem(*at as usize, *len as usize).map(<[u8]>::to_vec),
+        };
+        let bytes = bytes.map_err(|fault| format!("{path}: {fault}"))?;
+        std::fs::write(path, bytes).map_err(|err| format!("{path}: {err}"))?;
+        println!("\n{memory} [{at:#x}..{:#x}) written to: {path}", at + len);
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 use tch::{Device, Kind, Tensor};
 
-use crate::hardware::exu::FunctionalModel;
+use crate::hardware::exu::{FunctionalModel, Memory};
 use crate::isa::arch_state::{ArchState, Fault, HaltCause};
 use crate::isa::numerics::{self, Unary};
 use crate::isa::{Acc, Imm12, Instruction, MReg, MRegPair, Mxu, WBuf, XReg};
@@ -223,15 +223,15 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
             In::VmatmulAccMxu0 { vd, vs1, vs2 } => self.matmul(Mxu::Mxu0, vd, vs1, vs2, true),
             In::VmatmulAccMxu1 { vd, vs1, vs2 } => self.matmul(Mxu::Mxu1, vd, vs1, vs2, true),
 
-            // ---- DMA: DRAM {dma.base, x[rs]} <-> the VMEM line a word address names ----
+            // ---- DMA: bus address {dma.base, x[rs]} <-> the VMEM line a word address names ----
             In::DmaLoad { rd, rs1, rs2, .. } => {
-                let data = self.read_dram(self.dram_address(rs1), self.x(rs2) as usize)?;
+                let data = self.read_bus(self.bus_address(rs1), self.x(rs2) as usize)?;
                 self.write_vmem(self.line_address(self.x(rd)), &data)?;
             }
             In::DmaStore { rd, rs1, rs2, .. } => {
                 let start = self.line_address(self.x(rs1));
                 let data = self.read_vmem(start, self.x(rs2) as usize)?.to_vec();
-                self.write_dram(self.dram_address(rd), &data)?;
+                self.write_bus(self.bus_address(rd), &data)?;
             }
             In::DmaConfig { rs1, .. } => self.write_dma_base(self.x(rs1)),
         }
@@ -254,8 +254,8 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> ArchState<W
         ((words >> offset_bits) as usize & low_bits(bits(V / LINE_BYTES))) * LINE_BYTES
     }
 
-    // DMA's off-chip address
-    fn dram_address(&self, r: XReg) -> u64 {
+    // DMA's off-chip address: a physical address on the SoC bus (DRAM, or VMEM where it's mapped)
+    fn bus_address(&self, r: XReg) -> u64 {
         u64::from(self.read_dma_base()) << 32 | u64::from(self.x(r))
     }
 
@@ -411,6 +411,10 @@ impl<const W: usize, const I: usize, const V: usize, const D: usize> FunctionalM
 
     fn dma_base(&self) -> u32 {
         self.read_dma_base()
+    }
+
+    fn bus(&self, address: u64, len: u64) -> (Memory, u64) {
+        self.bus_target(address, len)
     }
 
     fn pc(&self) -> u32 {

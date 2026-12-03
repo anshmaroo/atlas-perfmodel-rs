@@ -1,5 +1,6 @@
 // Atlas with 16 x 16-byte tensor registers
 use super::atlas::{CLOCK_GHZ, DRAM_BASE, DRAM_BYTES, IMEM_BYTES, VMEM_BANK_BYTES, VMEM_BANKS};
+use super::atlas::VMEM_BUS_BASE;
 use crate::configs::HardwareConfig;
 use crate::hardware::core::CoreConfig;
 use crate::hardware::vmem::VmemConfig;
@@ -22,6 +23,6 @@ impl HardwareConfig for Atlas16 {
     }
 
     fn state() -> Self::State {
-        Self::State::new().with_dram_base(DRAM_BASE)
+        Self::State::new().with_dram_base(DRAM_BASE).with_vmem_bus_base(VMEM_BUS_BASE)
     }
 }
